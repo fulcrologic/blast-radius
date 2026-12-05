@@ -1328,8 +1328,10 @@ positions are **read-only**:
 | pattern var | a `def` passed by symbol at a `:pattern-arg` position — re-classified wholesale |
 | comparison | a direct argument of `=` / `not=` / `contains?` / `identical?`, or a `case` test |
 
-Anything not recognized stays "both" (recall-first). The readers side is unaffected: consumers
-were already complete via the keyword index. Ablate with `:fixes` lacking `:f6`.
+Anything not recognized stays "both" (recall-first). The readers side only gains: `:f6` moves
+a keyword from output to read and never drops one, and a pull-pattern join key — previously
+output-only, so the var asking for it was not a consumer of it — is now a read. Ablate with
+`:fixes` lacking `:f6`.
 
 ### 31.2 Opt-in rules (`blast/optional-rules`, enabled with `:extra-rules`)
 

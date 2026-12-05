@@ -58,6 +58,54 @@
     (transient {})
     call-usages)))
 
+(defn- usage-caller
+  "Returns the calling var symbol of call `usage`, or nil for a top-level usage."
+  [{:keys [from from-var]}]
+  (when (and from from-var) (symbol (str from) (str from-var))))
+
+(defn- written-syms
+  "Returns the symbols call `usage`'s callee may be WRITTEN as at the call site: through its
+   alias (`d/pull`), bare (referred) or fully qualified. clj-kondo records the alias but not
+   the literal text, so an un-aliased usage yields both remaining spellings."
+  [{:keys [alias to-ns callee]}]
+  (if alias
+    [(symbol (str alias) (str callee))]
+    [(symbol (str callee)) (symbol (str to-ns) (str callee))]))
+
+(defn- pattern-context
+  "Returns `{caller {:heads {written-sym arg-index} :refs {written-sym target-var}}}` for every
+   var that calls a sink carrying `:pattern-arg`: `:heads` is what `bio/classify-roles` needs
+   to find the pattern argument syntactically, `:refs` resolves a SYMBOL found there to the
+   var it names (a `def`-held pull pattern)."
+  [call-usages sinks]
+  (let [heads (reduce
+               (fn [acc {:keys [to] :as u}]
+                 (let [n      (:pattern-arg (get sinks to))
+                       caller (usage-caller u)]
+                   (if (and n caller)
+                     (reduce #(assoc-in %1 [caller :heads %2] n) acc (written-syms u))
+                     acc)))
+               {}
+               call-usages)]
+    (if (empty? heads)
+      heads
+      (reduce
+       (fn [acc {:keys [to-ns callee] :as u}]
+         (let [caller (usage-caller u)]
+           (if (contains? acc caller)
+             (reduce #(assoc-in %1 [caller :refs %2] (symbol (str to-ns) (str callee)))
+                     acc (written-syms u))
+             acc)))
+       heads
+       call-usages))))
+
+(defn- io-options
+  "Returns the `fast-symbol-io` opts implied by run `opts`: fix `:f6` (query-position keywords
+   are reads) and the project's `:component-macros`."
+  [{:keys [fixes component-macros]}]
+  (cond-> {:query-reads? (contains? (or fixes blast/default-fixes) :f6)}
+    (seq component-macros) (assoc :component-macros (into #{} (map name) component-macros))))
+
 (defn- fast-symbol-io
   "Returns `{var-sym profile}` in the §17 shape `blast-radius.io/symbol-io` produces,
    but built for whole-repo scale: file source is read ONCE per file (vars sliced from
@@ -66,45 +114,76 @@
 
    This is a performance specialization of `symbol-io` for the runnable CLI — it does
    not change `io.clj`'s semantics, only the iteration strategy (single-pass coupling +
-   per-file read caching) so the pipeline completes against the full dataico tree."
-  [normalized sinks src-root]
-  (let [coupling   (sink-coupling-by-caller (:call-usages normalized) sinks)
-        ;; Cache file -> line vector so each file is read exactly once.
-        file->lines (volatile! {})
-        lines-of   (fn [filename]
-                     (or (get @file->lines filename)
-                         (let [path (absolute-path src-root filename)
-                               ls   (try
-                                      (with-open [r (jio/reader path)]
-                                        (vec (line-seq r)))
-                                      (catch Exception _ []))]
-                           (vswap! file->lines assoc filename ls)
-                           ls)))]
-    (persistent!
-     (reduce
-      (fn [acc {:keys [sym filename row end-row]}]
-        (let [lines (lines-of filename)
-              end   (or end-row row)
-              slice (when (and row (seq lines))
-                      (subvec lines (min (dec row) (count lines))
-                              (min end (count lines))))
-              src   (when (seq slice) (str/join "\n" slice))
-              roles (if src (bio/classify-roles src)
-                        {:inputs #{} :outputs #{} :reads #{}})
-              io*   (get coupling sym {:read? false :write? false :source? false :sinks #{}})
-              kws   (into (into (:inputs roles) (:outputs roles)) (:reads roles))]
-          (assoc! acc sym
-                  {:sym        sym
-                   :file       filename
-                   :inputs     (:inputs roles)
-                   :outputs    (:outputs roles)
-                   :reads      (:reads roles)
-                   :writes     #{}
-                   :io         {:read? (:read? io*) :write? (:write? io*) :sinks (vec (:sinks io*))}
-                   :source?    (:source? io*)
-                   :provenance (zipmap kws (repeat #{:syntactic}))})))
-      (transient {})
-      (:vars normalized)))))
+   per-file read caching) so the pipeline completes against the full dataico tree.
+
+   `opts`: `:query-reads?` (fix `:f6`, default true) and `:component-macros` are passed to
+   `bio/classify-roles`. With `:query-reads?`, each var's calls to `:pattern-arg` sinks locate
+   its pull/query patterns, and a `def` handed to one as a symbol is re-classified as a
+   pattern-holding var (all of its keywords are reads)."
+  ([normalized sinks src-root] (fast-symbol-io normalized sinks src-root {}))
+  ([normalized sinks src-root {:keys [component-macros] :as opts}]
+   (let [call-usages (:call-usages normalized)
+         coupling    (sink-coupling-by-caller call-usages sinks)
+         query-reads? (get opts :query-reads? true)
+         patterns    (if query-reads? (pattern-context call-usages sinks) {})
+         ;; Cache file -> line vector so each file is read exactly once.
+         file->lines (volatile! {})
+         lines-of    (fn [filename]
+                       (or (get @file->lines filename)
+                           (let [path (absolute-path src-root filename)
+                                 ls   (try
+                                        (with-open [r (jio/reader path)]
+                                          (vec (line-seq r)))
+                                        (catch Exception _ []))]
+                             (vswap! file->lines assoc filename ls)
+                             ls)))
+         source-of   (fn [{:keys [filename row end-row]}]
+                       (let [lines (lines-of filename)
+                             end   (or end-row row)
+                             slice (when (and row (seq lines))
+                                     (subvec lines (min (dec row) (count lines))
+                                             (min end (count lines))))]
+                         (when (seq slice) (str/join "\n" slice))))
+         roles-of    (fn [{:keys [sym] :as var-def} extra]
+                       (if-let [src (source-of var-def)]
+                         (bio/classify-roles src (merge {:query-reads?     query-reads?
+                                                         :component-macros component-macros
+                                                         :pattern-heads    (get-in patterns [sym :heads])}
+                                                        extra))
+                         {:inputs #{} :outputs #{} :reads #{}}))
+         profile     (fn [{:keys [sym filename]} roles]
+                       (let [io* (get coupling sym {:read? false :write? false :source? false :sinks #{}})
+                             kws (into (into (:inputs roles) (:outputs roles)) (:reads roles))]
+                         {:sym        sym
+                          :file       filename
+                          :inputs     (:inputs roles)
+                          :outputs    (:outputs roles)
+                          :reads      (:reads roles)
+                          :writes     #{}
+                          :io         {:read? (:read? io*) :write? (:write? io*) :sinks (vec (:sinks io*))}
+                          :source?    (:source? io*)
+                          :provenance (zipmap kws (repeat #{:syntactic}))}))
+         pattern-vars (volatile! #{})
+         profiles    (persistent!
+                      (reduce
+                       (fn [acc {:keys [sym] :as var-def}]
+                         (let [roles (roles-of var-def nil)]
+                           (when-let [syms (seq (:pattern-syms roles))]
+                             (vswap! pattern-vars into (keep (get-in patterns [sym :refs] {})) syms))
+                           (assoc! acc sym (profile var-def roles))))
+                       (transient {})
+                       (:vars normalized)))]
+     ;; second pass: a `def` used as a sink's pattern holds a pattern, not data
+     (if (empty? @pattern-vars)
+       profiles
+       (reduce
+        (fn [acc {:keys [sym] :as var-def}]
+          (if (contains? @pattern-vars sym)
+            (assoc acc sym (assoc (profile var-def (roles-of var-def {:pattern-var? true}))
+                                  :pattern-var? true))
+            acc))
+        profiles
+        (:vars normalized))))))
 
 (def ^:private default-opts
   "General defaults (project-specifics come from `<repo-root>/.blast-radius.edn`)."
@@ -267,7 +346,7 @@
    files. An `:added` var gets `{}` (it produced nothing before). A removed/modified var that
    the old analysis cannot see is left out (unknown). Any failure is non-fatal: `:skipped`
    carries the reason and is disclosed on the recall frontier."
-  [{:keys [repo-root ref-a cache-dir kondo-bin paths ns-prefixes]} sinks changed]
+  [{:keys [repo-root ref-a cache-dir kondo-bin paths ns-prefixes] :as opts} sinks changed]
   (let [touched (filterv #(contains? #{:removed :modified} (:status %)) changed)
         files   (into (sorted-set) (comp (map :file) (filter #(under-paths? paths %))) touched)
         added   (into {} (comp (filter #(= :added (:status %))) (map (fn [c] [(:sym c) {}]))) changed)]
@@ -281,7 +360,7 @@
                                                 cache-dir (assoc :cache-dir cache-dir)
                                                 kondo-bin (assoc :kondo-bin kondo-bin))))
               src-root (analysis/materialized-tree-dir repo-root ref-a {:paths files})
-              io       (fast-symbol-io norm sinks src-root)
+              io       (fast-symbol-io norm sinks src-root (io-options opts))
               declared (declared->profiles (plugins/analyze-forms norm {:src-root src-root}))
               graph    (cg/build-call-graph norm {:ns-prefixes ns-prefixes})
               profiles (stamp-roles (reduce-kv (fn [acc sym prof] (update acc sym merge-profile prof)) io declared)
@@ -359,7 +438,7 @@
         kw-index        (ki/keyword-index (or (:analysis normalized) normalized))
         ;; (4) direct I/O profiles (T3) + declarative profiles (T5 plugins).
         sinks           (bio/read-sinks (sinks-source repo-root sinks-file))
-        io-profiles     (fast-symbol-io normalized sinks src-root)
+        io-profiles     (fast-symbol-io normalized sinks src-root (io-options opts))
         declared        (plugins/analyze-forms normalized {:src-root src-root})
         ;; (5) keyword dictionary (T1) — RAD universe widened with declared kws.
         declared-kws    (into #{} (keep :declares-keyword) (vals declared))

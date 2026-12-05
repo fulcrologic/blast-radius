@@ -60,8 +60,15 @@
             every attribute ~4000 transitive callers). The seed itself always expands, so a
             changed registry's direct consumers are kept. CAVEAT: a `def`-bound CALLABLE
             (factory/partial/comp) is gated too — a narrow recall risk the precision pass
-            should watch; ablate `:f5` to disable."
-  #{:f1 :f2 :f3 :f4 :f5})
+            should watch; ablate `:f5` to disable.
+     :f6 — QUERY-POSITION KEYWORDS ARE READS, NEVER PRODUCTION. Applied by the T3 classifier
+            (`blast-radius.io/classify-roles`), not here: a keyword inside a Datalog query, a
+            component `:query`/`:ident`, a pull pattern handed to a `:pattern-arg` sink (or the
+            `def` holding one), or under `=`/`contains?`/`case` names an attribute to DEMAND
+            it. Before this, a pull-pattern join `{:invoice/items [...]}` was a map key and
+            so an OUTPUT, and every plain keyword in a query was ambiguous (both) — the
+            commonest way a reader was credited with supplying what it reads."
+  #{:f1 :f2 :f3 :f4 :f5 :f6})
 
 (def declarative-macro-names
   "Names (namespace-independent) of the RAD/Fulcro DECLARATION macros whose vars couple via

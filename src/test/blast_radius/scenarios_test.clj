@@ -147,3 +147,22 @@
       (is (false? (-> result :changes first :write-coupled?)))
       (is (some #(str/starts-with? % "pure-reader prune: 1 changed var(s)") (get-in result [:run :recall-frontier]))
           "the prune is disclosed on the recall frontier, never silent"))))
+
+(deftest query-position-keywords-are-not-supply
+  (let [audit    "src/main/shop/audit.clj"
+        no-f6    {:fixes #{:f1 :f2 :f3 :f4 :f5}}
+        body     [[audit "(:invoice/notes inv)" "(str (:invoice/notes inv))"]]
+        pattern  [[audit "[:invoice/notes {:invoice/lines [:line/qty]}]" "[:invoice/notes {:invoice/lines [:line/qty :line/id]}]"]]]
+    (testing "a writer supplies what it CONSTRUCTS, not the attributes its pull pattern asks for (fix :f6)"
+      (let [n (named (radius "pull-pattern" body))]
+        (is (= #{'shop.stock/audit-rows} (set (keys n))))
+        (is (= #{:audit/note :audit/lines} (n 'shop.stock/audit-rows)))))
+    (testing "with :f6 ablated the pattern's keywords count as production again"
+      (is (contains? (named (radius "pull-pattern-no-f6" body no-f6)) 'shop.stock/notes-report)))
+    (testing "a changed `def` holding a pull pattern makes its caller stale but supplies nothing itself"
+      (let [n (named (radius "pattern-var" pattern))]
+        (is (= #{} (n 'shop.audit/audit-log!)))
+        (is (contains? n 'shop.stock/audit-rows))
+        (is (not (contains? n 'shop.stock/notes-report)))))
+    (testing "ablated, the pattern var supplies every keyword it lists"
+      (is (contains? (named (radius "pattern-var-no-f6" pattern no-f6)) 'shop.stock/notes-report)))))

@@ -201,44 +201,172 @@
   (or (map-key-position? kw-zloc)
       (kw-arg-of-call? kw-zloc produce-fns)))
 
+(defn- child-index
+  "Returns the 0-based index of `zloc` among its parent's sexpr-bearing children (the head
+   of a list is index 0)."
+  [zloc]
+  (loop [z (z/left zloc), i 0]
+    (if z (recur (z/left z) (inc i)) i)))
+
+(defn- token-value
+  "Returns the sexpr of token location `zloc`, or nil when `zloc` is not a token (or its
+   sexpr cannot be taken)."
+  [zloc]
+  (when (and zloc (= :token (z/tag zloc)))
+    (try (z/sexpr zloc) (catch Exception _ nil))))
+
+(def ^:private compare-fns
+  "Fns whose DIRECT keyword arguments are being TESTED, never constructed: the code depends on
+   the keyword's supply (a read), it does not produce it."
+  '#{= not= identical? keyword-identical? contains?
+     clojure.core/= clojure.core/not= clojure.core/identical? clojure.core/contains?})
+
+(defn- case-test-position?
+  "Returns true when `kw-zloc` is a TEST constant of a `case` (an even child index >= 2 with a
+   result to its right) — the trailing default expression is not a test."
+  [kw-zloc]
+  (when-let [parent (z/up kw-zloc)]
+    (and (= :list (z/tag parent))
+         (contains? '#{case clojure.core/case} (list-head-sym parent))
+         (let [i (child-index kw-zloc)]
+           (and (>= i 2) (even? i) (some? (z/right kw-zloc)))))))
+
+(defn- compare-position?
+  "Returns true when keyword location `kw-zloc` is being compared/tested rather than
+   constructed: a direct argument of `=`/`not=`/`contains?`/…, or a `case` test constant."
+  [kw-zloc]
+  (or (kw-arg-of-call? kw-zloc compare-fns)
+      (case-test-position? kw-zloc)))
+
+(defn- datalog-query?
+  "Returns true when `zloc` is a Datalog query literal: a vector with a top-level `:find`
+   clause, or a map with a `:find` key. Every qualified keyword inside one is an attribute
+   the query READS (`[?e :invoice/total ?t]`) — a query never constructs data."
+  [zloc]
+  (and (contains? #{:vector :map} (z/tag zloc))
+       (loop [c (z/down zloc)]
+         (cond
+           (nil? c) false
+           (= :find (token-value c)) true
+           :else (recur (z/right c))))))
+
+(def default-component-macros
+  "Names (as written, namespace ignored) of component-defining macros whose options map
+   carries `:query` / `:ident` — the client's DEMAND declaration (§28/§29)."
+  #{"defsc"})
+
+(defn- component-query-value?
+  "Returns true when `zloc` is the VALUE of `:query` or `:ident` in the options map of a
+   component macro (`defsc`): the EQL the component demands, never data it constructs."
+  [zloc component-macros]
+  (and (contains? #{:query :ident} (token-value (z/left zloc)))
+       (when-let [m (z/up zloc)]
+         (and (= :map (z/tag m))
+              (when-let [form (z/up m)]
+                (and (= :list (z/tag form))
+                     (when-let [head (list-head-sym form)]
+                       (contains? component-macros (name head)))))))))
+
+(defn- threaded-shift
+  "Returns 1 when list location `call-zloc` is a step of a thread-FIRST form (so its first
+   written argument is really its SECOND), else 0. `->>` appends, which does not move a
+   leading argument index, so it needs no shift."
+  [call-zloc]
+  (let [parent (z/up call-zloc)
+        head   (when (and parent (= :list (z/tag parent)))
+                 (some-> (list-head-sym parent) name))
+        i      (child-index call-zloc)]
+    (cond
+      (contains? #{"->" "some->" "doto"} head) (if (>= i 2) 1 0)
+      (= "cond->" head)                        (if (and (>= i 3) (odd? i)) 1 0)
+      :else                                    0)))
+
+(defn- pattern-arg-position?
+  "Returns true when `zloc` is the argument at a registered sink's `:pattern-arg` position
+   (`(d/pull db PATTERN eid)`), accounting for thread-first shifting. `pattern-heads` is
+   `{head-symbol-as-written arg-index}` for the var being classified."
+  [zloc pattern-heads]
+  (when (seq pattern-heads)
+    (when-let [call (z/up zloc)]
+      (when (= :list (z/tag call))
+        (when-let [n (get pattern-heads (list-head-sym call))]
+          (= (child-index zloc) (- (inc n) (threaded-shift call))))))))
+
+(defn- read-region?
+  "Returns true when `zloc` is the root of a QUERY-POSITION region: a Datalog query, a
+   component `:query`/`:ident`, or a pull/query pattern passed to a registered sink."
+  [zloc {:keys [pattern-heads component-macros]}]
+  (or (datalog-query? zloc)
+      (component-query-value? zloc component-macros)
+      (pattern-arg-position? zloc pattern-heads)))
+
 (defn- classify-occurrence
   "Returns `#{:output}` / `#{:read}` / `#{:output :read}` for the qualified keyword at
    zipper location `kw-zloc`, by syntactic position. Defaults (when neither a clear produce
-   nor a clear lookup position is detected) to BOTH (recall-first, §8)."
-  [kw-zloc]
+   nor a clear lookup position is detected) to BOTH (recall-first, §8).
+
+   With `(:query-reads? ctx)` (fix `:f6`), a keyword in QUERY position — inside a Datalog
+   query, a component `:query`/`:ident`, a sink's pull/query pattern, or under comparison — is
+   a READ only: such code names the attribute to DEMAND it and cannot be its supply."
+  [kw-zloc region? ctx]
   (let [produce? (produce-position? kw-zloc)
         lookup?  (lookup-position? kw-zloc)]
     (cond
+      (and (:query-reads? ctx)
+           (or region? (:all-reads? ctx) (compare-position? kw-zloc)))
+      #{:read}
       (and produce? (not lookup?)) #{:output}
       (and lookup? (not produce?)) #{:read}
       :else #{:output :read})))
 
+(defn- collect-roles
+  "Depth-first walk of the form at `z`, accumulating `{:outputs :reads :pattern-syms}` into
+   `acc`. `region?` is true once the walk is inside a query-position region (`read-region?`),
+   so each node is tested for region-hood exactly once. Keywords in `inputs` (arg-vector
+   destructures) and `:keys` modifiers are skipped — they are not body roles."
+  [z region? ctx inputs acc]
+  (let [region? (or region? (and (:query-reads? ctx) (read-region? z ctx)))]
+    (cond
+      (qualified-keyword-node? z)
+      (let [kw (z/sexpr z)]
+        (if (or (contains? inputs kw) (keys-destructuring-modifier? kw))
+          acc
+          (let [cls (classify-occurrence z region? ctx)]
+            (cond-> acc
+              (cls :output) (update :outputs conj kw)
+              (cls :read)   (update :reads conj kw)))))
+
+      ;; a SYMBOL handed to a sink as its pattern names a pattern-holding var
+      (and (seq (:pattern-heads ctx))
+           (symbol? (token-value z))
+           (pattern-arg-position? z (:pattern-heads ctx)))
+      (update acc :pattern-syms conj (z/sexpr z))
+
+      :else
+      (loop [c (z/down z), acc acc]
+        (if c
+          (recur (z/right c) (collect-roles c region? ctx inputs acc))
+          acc)))))
+
+(def ^:private def-heads
+  "Heads of plain value definitions: they have no argument vector."
+  '#{def defonce clojure.core/def clojure.core/defonce})
+
 (defn- classify-roles*
   "Implementation of `classify-roles` over an already-parsed top-form zipper `root`."
-  [root]
-  (let [inputs    (arg-destructure-inputs root)
-        ;; keyword occurrences in the BODY (skip those inside the arg vector(s), which are
-        ;; inputs already accounted for). We zip-walk the whole form and skip occurrences
-        ;; whose role is purely arg-destructure (handled by `inputs`).
-        roles     (loop [z (z/down root)
-                         acc {:outputs #{} :reads #{}}]
-                    (cond
-                      (or (nil? z) (z/end? z)) acc
-                      (qualified-keyword-node? z)
-                      (let [kw (z/sexpr z)]
-                        (if (or (contains? inputs kw)
-                                (keys-destructuring-modifier? kw))
-                          ;; an input destructure key or a :keys modifier — not a body role
-                          (recur (z/next z) acc)
-                          (let [cls (classify-occurrence z)]
-                            (recur (z/next z)
-                                   (cond-> acc
-                                     (cls :output) (update :outputs conj kw)
-                                     (cls :read)   (update :reads conj kw))))))
-                      :else (recur (z/next z) acc)))]
-    {:inputs  inputs
-     :outputs (:outputs roles)
-     :reads   (:reads roles)}))
+  [root {:keys [pattern-heads pattern-var?] :as opts}]
+  (let [value-def? (contains? def-heads (list-head-sym root))
+        ctx       {:query-reads?     (get opts :query-reads? true)
+                   :all-reads?       (boolean (and pattern-var? value-def?))
+                   :pattern-heads    pattern-heads
+                   :component-macros (or (:component-macros opts) default-component-macros)}
+        ;; a `def`'s vector value is data, not an argument vector
+        inputs    (if value-def? #{} (arg-destructure-inputs root))
+        roles     (collect-roles root false ctx inputs {:outputs #{} :reads #{} :pattern-syms #{}})]
+    (cond-> {:inputs  inputs
+             :outputs (:outputs roles)
+             :reads   (:reads roles)}
+      (seq (:pattern-syms roles)) (assoc :pattern-syms (:pattern-syms roles)))))
 
 (defn classify-roles
   "Returns `{:inputs #{kw} :outputs #{kw} :reads #{kw}}` for the var whose source is
@@ -249,20 +377,36 @@
                     `{ns/keys [...]}`, `:as`/associative destructure).
      * `:outputs` - qualified kw in map-literal KEY position, or a keyword arg of
                     `assoc`/`assoc-in`/`update`/`update-in` (PRODUCE signal).
-     * `:reads`   - qualified kw in LOOKUP position (`(:k x)`, `(get x :k)`).
+     * `:reads`   - qualified kw in LOOKUP position (`(:k x)`, `(get x :k)`), or in QUERY
+                    position (below).
 
    Keywords whose role is ambiguous are classified as BOTH `:reads` and `:outputs`
    (recall-first, §8). `:inputs` are EXCLUDED from `:reads`/`:outputs` (a key destructured
    from the args is an expected input, not a body-level produce/read).
 
+   QUERY position (fix `:f6`, on unless `(:query-reads? opts)` is false) is READ-ONLY even
+   where the shape looks like construction — a join key `{:invoice/items [...]}` in a pull
+   pattern is a map key, but it demands the attribute, it does not supply it:
+
+     * anywhere inside a Datalog query literal (a vector/map with a `:find` clause);
+     * the `:query` / `:ident` of a component macro (`:component-macros`, default `defsc`);
+     * the literal at a registered sink's `:pattern-arg`, given `(:pattern-heads opts)` =
+       `{head-symbol-as-written arg-index}` for this var (thread-first aware);
+     * a direct argument of `=`/`not=`/`contains?`/`identical?`, or a `case` test constant;
+     * every keyword of a `def` when `(:pattern-var? opts)` (its var is used as a pattern).
+
+   When a SYMBOL sits at a pattern-arg position the result also carries `:pattern-syms`
+   (the symbols as written) so the caller can resolve them to pattern-holding vars.
+
    Returns empty role sets when `var-form` is not parseable as a single Clojure form (e.g.
    a row-range slice that split a reader conditional) — recall-first; those keywords are
    still attributed at file level by `blast-radius.keyword-index`."
-  [var-form]
-  (let [root (try (z/of-string var-form) (catch Exception _ nil))]
-    (if (nil? root)
-      {:inputs #{} :outputs #{} :reads #{}}
-      (classify-roles* root))))
+  ([var-form] (classify-roles var-form {}))
+  ([var-form opts]
+   (let [root (try (z/of-string var-form) (catch Exception _ nil))]
+     (if (nil? root)
+       {:inputs #{} :outputs #{} :reads #{}}
+       (classify-roles* root opts)))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Direct sink coupling (var's outgoing calls vs sinks.edn)

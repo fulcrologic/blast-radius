@@ -72,11 +72,14 @@
                                           project scoping (§27.2/§307).
                            - `:callee`    the bare callee var name symbol (clj-kondo `:name`).
                          `:from`/`:from-var` (caller ns / caller var) are passed through.
-     * `:keywords`     - `(:keywords analysis)`, the qualified-keyword occurrences."
+     * `:keywords`     - `(:keywords analysis)`, the qualified-keyword occurrences.
+     * `:namespace-usages` - `(:namespace-usages analysis)`, passed through (the per-file
+                         alias map `plugins/analyze-forms` resolves macro heads with)."
   [raw-or-analysis]
-  (let [{:keys [var-definitions var-usages keywords]} (analysis-of raw-or-analysis)
+  (let [{:keys [var-definitions var-usages keywords namespace-usages]} (analysis-of raw-or-analysis)
         var-defs (vec var-definitions)]
     {:var-defs    var-defs
+     :namespace-usages (vec namespace-usages)
      :vars        (mapv (fn [{:keys [ns name] :as v}]
                           (assoc v :sym (symbol (str ns) (str name))))
                         var-defs)
@@ -167,28 +170,34 @@
 
    `opts`:
      * `:paths`        - repo-relative subtrees (or individual files) to analyze (default `[\"src\"]`).
-     * `:cache-dir`    - where to store `analysis-<tree-sha>.edn` (default `<repo-root>/.blast-radius`).
-     * `:cache-tag`    - optional suffix for the cache file name. REQUIRED when `:paths` is not
-                         the project's usual full path set (e.g. the OLD ref linted for the
-                         changed files only), so a partial analysis never answers for a full one.
+     * `:cache-dir`    - where to store `analysis-<tree-sha>-<paths-hash>.edn` (default
+                         `<repo-root>/.blast-radius`). The PATH SET is part of the key, so an
+                         analysis of some paths never answers for an analysis of others.
      * `:kondo-bin`    - native clj-kondo binary (default `\"clj-kondo\"` on PATH)."
-  [repo-root ref {:keys [paths cache-dir cache-tag kondo-bin] :or {paths ["src"] kondo-bin "clj-kondo"}}]
+  [repo-root ref {:keys [paths cache-dir kondo-bin] :or {paths ["src"] kondo-bin "clj-kondo"}}]
   (let [sha   (tree-sha repo-root ref)
         cdir  (or cache-dir (str repo-root "/.blast-radius"))
-        cfile (io/file cdir (str "analysis-" sha (when cache-tag (str "-" cache-tag)) ".edn"))]
+        cfile (io/file cdir (str "analysis-" sha "-" (Integer/toHexString (hash (vec (sort paths)))) ".edn"))]
     (if (and sha (.exists cfile))
       (read-cached (.getPath cfile))
-      (let [tmp (materialized-tree-dir repo-root ref {:paths paths})]
+      (let [tmp  (materialized-tree-dir repo-root ref {:paths paths})
+            part (io/file cdir (str (.getName cfile) ".part"))
+            sq   (fn [x] (str "'" (str/replace (str x) "'" "'\\''") "'"))]
         (io/make-parents (.getPath cfile))
         ;; Native clj-kondo: its `:format :edn` output is itself `{:analysis … :findings …}`,
         ;; which `read-cached` (`(:analysis …)`) consumes directly. Run with cwd = the tree so
         ;; clj-kondo finds the copied `.clj-kondo` and emits repo-relative `:filename`s.
-        (let [lint-paths (str/join " " paths)
-              cmd (format "cd '%s' && %s --lint %s --config '{:output {:analysis {:keywords true} :format :edn}}' > '%s'"
-                          tmp kondo-bin lint-paths (.getPath cfile))
+        ;; The output goes to a `.part` file and is moved into the cache only once it holds an
+        ;; analysis, so a failed or interrupted lint can never poison the cache.
+        (let [cmd (format "cd %s && %s --lint %s --config '{:output {:analysis {:keywords true} :format :edn}}' > %s"
+                          (sq tmp) kondo-bin (str/join " " (map sq paths)) (sq (.getPath part)))
               {:keys [exit err]} (shell/sh "bash" "-c" cmd)]
           ;; clj-kondo exits non-zero (2/3) when it finds lint warnings — that is NOT a failure
-          ;; for our analysis use; only a missing/!=0-with-empty-output is.
-          (when (and (not (.exists cfile)) (not (zero? exit)))
-            (throw (ex-info "clj-kondo analysis failed" {:exit exit :err err})))
-          (read-cached (.getPath cfile)))))))
+          ;; for our analysis use; an output that is missing or carries no analysis is.
+          (let [analysis (when (and (.exists part) (pos? (.length part)))
+                           (try (kw-index/read-analysis part) (catch Exception _ nil)))]
+            (when-not (map? analysis)
+              (.delete part)
+              (throw (ex-info "clj-kondo analysis failed" {:exit exit :err err :ref ref :paths paths})))
+            (.renameTo part cfile)
+            analysis))))))

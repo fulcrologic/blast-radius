@@ -187,7 +187,7 @@
    `defattr` seed carries the keyword(s) it PRODUCES on the supply side (§24 declaration-primary).
 
      * resolver / mutation -> `:declared-outputs` (its declared output EQL) and `:source?`/`:io`.
-     * `defattr`           -> produces its attribute keyword (`:type`), making the attr a source
+     * `defattr`           -> produces its attribute keyword (`:declares-keyword`), making the attr a source
                               of that keyword so a model change fires the data cascade (§28/§29).
 
    Declared production lands in `:declared-outputs` (NOT `:outputs`), kept DISTINCT from the
@@ -196,16 +196,14 @@
    the declared set."
   [declared]
   (reduce-kv
-   (fn [acc sym {:keys [outputs source? io type declares-keyword] :as prof}]
-     (let [attr-kw  (when (keyword? type) type)
-           dk       (when (keyword? declares-keyword) declares-keyword)
-           produced (into #{} (concat (when (coll? outputs) outputs)
-                                      (when attr-kw [attr-kw]) (when dk [dk])))]
+   (fn [acc sym {:keys [outputs source? io declares-keyword] :as prof}]
+     (let [dk       (when (keyword? declares-keyword) declares-keyword)
+           produced (into #{} (concat (when (coll? outputs) outputs) (when dk [dk])))]
        (assoc acc sym
               (cond-> {:sym sym :declared-outputs produced :reads (set (:inputs prof))
                        :io (or io {}) :source? (boolean (or source? (seq produced)))
                        :provenance :declared}
-                attr-kw (assoc :declares-keyword attr-kw)))))
+                dk (assoc :declares-keyword dk)))))
    {}
    declared))
 
@@ -279,8 +277,7 @@
         (let [files    (vec files)
               norm     (analysis/normalize
                         (analysis/analyze-ref repo-root ref-a
-                                              (cond-> {:paths     files
-                                                       :cache-tag (str "old-" (Integer/toHexString (hash files)))}
+                                              (cond-> {:paths files}
                                                 cache-dir (assoc :cache-dir cache-dir)
                                                 kondo-bin (assoc :kondo-bin kondo-bin))))
               src-root (analysis/materialized-tree-dir repo-root ref-a {:paths files})
@@ -419,7 +416,6 @@
         var->declared-kws (into {}
                                 (keep (fn [[s p]]
                                         (let [ks (into #{} (concat
-                                                            (when (keyword? (:type p)) [(:type p)])
                                                             (when (keyword? (:declares-keyword p)) [(:declares-keyword p)])
                                                             (when (coll? (:outputs p)) (:outputs p))))]
                                           (when (seq ks) [s ks]))))

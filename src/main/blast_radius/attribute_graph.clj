@@ -147,7 +147,7 @@
      * `:declared-profiles` - `{var-sym declared-profile}` from the §22 declaration plugins;
        declaration-primary (§29) source for declarative vars. Provenance `:declared`.
      * `:io-profiles` - `{var-sym io-profile}` from T3/T4 (`blast-radius.io` /
-       `blast-radius.inferred-io`); co-occurrence supply/demand for non-declarative vars.
+       `blast-radius.infer`); co-occurrence supply/demand for non-declarative vars.
        Provenance `:inferred` when the profile carries `:inferred-reads`/`:writes`, else
        `:syntactic`.
      * `:kw-index` - the `blast-radius.keyword-index` result; its `:kw->vars` is the §28

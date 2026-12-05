@@ -518,10 +518,11 @@ are the `:rules` / `:fixes` switches that ablate each line.
 | `SRC(v,K)` (§1.3) | `producer?` for reached vars; `write-coupled?` for changed vars (rule `:write-path-supply`) | conforms — previously gated on the T4 `:source?` flag (calls a *read* sink), which is not `SRC` |
 | (R0) seed | `Δ.changed` from `changed/changed-vars` | conforms |
 | (RA) from `x ∈ Δ.changed` and their callers | `:call` tasks, F4/F5-gated | conforms |
-| (RA) from data-reached `x` | not applied | **bounded** — disclosed on `F` every run (design §30.4) |
+| (RA) from data-reached `x` | `:rcall` tasks, only under the opt-in rule `:reader-callers` | **bounded by default** — disclosed on `F` every run (design §30.4, §31.2) |
 | (RB) `K ∈ ΔK`, modified/appeared producers | `seed-supply` `:supply` | conforms |
 | (RB) `K ∈ ΔK`, **disappeared** producers | `seed-supply` from the `ref-a` profile (rule `:old-side-supply`) | conforms — previously absent |
 | (RB′) from data-reached `x` | `:supply` tasks (the cascade) | conforms |
 | (RB′) from call-reached `x` | `:supply` tasks (rule `:stale-producers`) | conforms — previously absent |
 | T2 witness | `:hop`, `:stale-via`, `:via-keywords`, `:keywords {K {:producers …}}`, per-file `:change` origins | conforms — previously only `:via-keywords` |
+| `K ∈ SRC(v,·)` precision | T3 roles; query-position keywords are reads only (fix `:f6`, design §31.1) | conforms — previously a pull-pattern join key or query attribute counted as supply |
 | Issue 1 (any edit perturbs every `K` the var sources) | unchanged over-approximation; the §19 delta (`:appeared`/`:disappeared`/`:retained`) orders it | slack, ranked |

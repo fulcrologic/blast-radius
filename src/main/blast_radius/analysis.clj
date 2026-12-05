@@ -148,7 +148,9 @@
                       (sq repo-root) (sq ref) (str/join " " (map sq paths)) (sq tmp))
           {:keys [exit err]} (shell/sh "bash" "-c" (str "set -o pipefail; " cmd))]
       (when-not (zero? exit)
-        (throw (ex-info "git archive | tar failed" {:ref ref :paths paths :err err}))))
+        (throw (ex-info (str "could not read ref `" ref "` (git archive failed): "
+                             (first (str/split-lines (str/trim (str err)))))
+                        {:ref ref :paths paths :err err}))))
     (let [kondo-cfg (io/file repo-root ".clj-kondo")]
       (when (.exists kondo-cfg)
         (shell/sh "bash" "-c"

@@ -208,8 +208,9 @@
      :type             type
      :provenance       :declared}))
 
-;; Pathom 3 / 2 resolver wrappers. The dataico project-configurable :macro-set adds
-;; dataico.lib.pathom-wrappers/defresolver (see analyze-forms), but built-ins cover stock.
+;; Pathom 3 / 2 resolver wrappers. Built-ins cover the stock macros (plus the wrappers the
+;; tool was first calibrated with); a project maps ITS wrappers to a kind with
+;; `.blast-radius.edn :declaration-macros` (see `analyze-forms` `:macro-kinds`).
 (defmethod analyze-form 'com.wsscode.pathom3.connect.operation/defresolver [form ctx]
   (resolver-profile form (:sym ctx)))
 (defmethod analyze-form 'com.wsscode.pathom.connect/defresolver [form ctx]
@@ -231,9 +232,21 @@
 ;; driver — re-read declarative vars by {:filename :row} and dispatch
 ;; ---------------------------------------------------------------------------
 
+(def macro-kind-profilers
+  "`{kind profile-fn}` — how a project's own declaration macro of each KIND is read. A wrapper
+   macro that keeps the stock macro's shape is declared in `.blast-radius.edn` as
+   `:declaration-macros {my.app.pathom/defresolver :resolver …}`:
+
+     * `:resolver`  — Pathom `defresolver` shape (`::pco/input` / `::pco/output` config map).
+     * `:mutation`  — Pathom/Fulcro `defmutation` shape.
+     * `:attribute` — RAD `defattr` shape (`(defattr sym :k/w :type {…})`)."
+  {:resolver  (fn [form ctx] (resolver-profile form (:sym ctx)))
+   :mutation  (fn [form ctx] (mutation-profile form (:sym ctx)))
+   :attribute (fn [form ctx] (defattr-profile form (:sym ctx)))})
+
 (def ^:private default-macro-set
   "The built-in set of declarative macro FQ symbols recognised by `analyze-forms` when a
-   project supplies no `:macro-set`. Projects SHOULD extend this with their own wrappers."
+   project supplies no `:macro-set`. Projects extend it with `:macro-kinds`."
   '#{com.wsscode.pathom3.connect.operation/defresolver
      com.wsscode.pathom.connect/defresolver
      com.wsscode.pathom.connect/defmutation
@@ -279,9 +292,13 @@
    `opts` keys:
      * `:src-root`  - directory prefix prepended to each var's (relative) `:filename` before
                       re-reading. Optional when var-defs already carry absolute filenames.
-     * `:macro-set` - project-configurable set of FQ declarative macro symbols."
-  [normalized {:keys [macro-set src-root] :as _opts}]
-  (let [macro-set (or macro-set default-macro-set)
+     * `:macro-set` - project-configurable set of FQ declarative macro symbols (each needs an
+                      `analyze-form` method).
+     * `:macro-kinds` - `{fq-macro-sym kind}` for project wrapper macros that keep a stock
+                      shape (`macro-kind-profilers`); added to the macro set and read by KIND,
+                      no `analyze-form` method needed."
+  [normalized {:keys [macro-set macro-kinds src-root] :as _opts}]
+  (let [macro-set (into (or macro-set default-macro-set) (keys macro-kinds))
         vars      (:vars normalized)
         abs-path  (fn [filename]
                     (let [f (str filename)]
@@ -297,7 +314,9 @@
                                :sym sym :defined-by defined-by :macro-set macro-set)
                 form    (try (form-at path row) (catch Throwable _ nil))
                 profile (when (and (seq? form) (seq form))
-                          (try (analyze-form form ctx)
+                          (try (if-let [profiler (get macro-kind-profilers (get macro-kinds defined-by))]
+                                 (profiler form ctx)
+                                 (analyze-form form ctx))
                                (catch Throwable _ nil)))]
             (cond-> acc profile (assoc! sym profile)))
           acc))

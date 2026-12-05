@@ -255,15 +255,16 @@
    re-read source from (forms by `{:filename :row}`, file slices): the MATERIALIZED ref-b tree
    (so a historical commit's rows match its analysis), or `repo-root` when a `:cached-analysis`
    is supplied (then re-reads come from the working tree)."
-  [{:keys [repo-root cached-analysis ref-b cache-dir kondo-bin paths]}]
+  [{:keys [repo-root cached-analysis ref-b cache-dir kondo-bin paths] :as opts}]
   (if (and cached-analysis (.exists (jio/file cached-analysis)))
-    {:normalized (analysis/normalize (analysis/read-cached cached-analysis))
+    {:normalized (analysis/normalize (analysis/read-cached cached-analysis) opts)
      :src-root   repo-root}
     {:normalized (analysis/normalize
                   (analysis/analyze-ref repo-root ref-b (cond-> {}
                                                           cache-dir (assoc :cache-dir cache-dir)
                                                           kondo-bin (assoc :kondo-bin kondo-bin)
-                                                          paths     (assoc :paths paths))))
+                                                          paths     (assoc :paths paths)))
+                  opts)
      ;; ensure the ref-b tree exists (idempotent) and re-read source from it.
      :src-root   (analysis/materialized-tree-dir repo-root ref-b {:paths (or paths ["src"])})}))
 
@@ -365,10 +366,12 @@
                         (analysis/analyze-ref repo-root ref-a
                                               (cond-> {:paths files}
                                                 cache-dir (assoc :cache-dir cache-dir)
-                                                kondo-bin (assoc :kondo-bin kondo-bin))))
+                                                kondo-bin (assoc :kondo-bin kondo-bin)))
+                        opts)
               src-root (analysis/materialized-tree-dir repo-root ref-a {:paths files})
               io       (fast-symbol-io norm sinks src-root (io-options opts))
-              declared (declared->profiles (plugins/analyze-forms norm {:src-root src-root}))
+              declared (declared->profiles (plugins/analyze-forms norm {:src-root    src-root
+                                                                        :macro-kinds (:declaration-macros opts)}))
               graph    (cg/build-call-graph norm {:ns-prefixes ns-prefixes})
               profiles (stamp-roles (reduce-kv (fn [acc sym prof] (update acc sym merge-profile prof)) io declared)
                                     io graph)
@@ -424,7 +427,13 @@
      * `:extra-rules`     - optional subset of `blast/optional-rules` to turn ON in addition
                             (`:reader-callers`, `:wire-writes`).
      * `:component-macros`- names of the project's own `defsc`-like macros (their `:query` /
-                            `:ident` are reads, fix `:f6`)."
+                            `:ident` are reads, fix `:f6`).
+     * `:sink-ns-aliases` - `{wrapper-ns underlying-ns}`: project namespaces that re-export an
+                            I/O library under the same fn names (merged over the built-ins).
+     * `:declaration-macros` - `{fq-macro-sym :resolver|:mutation|:attribute}`: project
+                            wrapper macros that keep a stock declaration shape.
+     * `:ownership-keywords` - the tenant-identity keyword(s) (§27.3 `:ownership` class;
+                            default `#{:company/id}`)."
   [opts]
   (let [repo-root       (or (:repo-root opts) (System/getProperty "user.dir"))
         ;; merge order: general defaults < project `.blast-radius.edn` < explicit opts.
@@ -454,11 +463,13 @@
         wire-sinks      (into #{} (keep (fn [[sym sink]] (when (:wire? sink) sym))) all-sinks)
         sinks           (if (contains? rules :wire-writes) all-sinks (reduce dissoc all-sinks wire-sinks))
         io-profiles     (fast-symbol-io normalized sinks src-root (io-options opts))
-        declared        (plugins/analyze-forms normalized {:src-root src-root})
+        macro-kinds     (:declaration-macros opts)
+        declared        (plugins/analyze-forms normalized {:src-root src-root :macro-kinds macro-kinds})
         ;; (5) keyword dictionary (T1) — RAD universe widened with declared kws.
         declared-kws    (into #{} (keep :declares-keyword) (vals declared))
         dictionary      (dict/build-dictionary normalized kw-index
-                                               {:rad-attrs declared-kws})
+                                               {:rad-attrs          declared-kws
+                                                :ownership-keywords (:ownership-keywords opts)})
         ;; (6) changed vars over the git range.
         changed         (changed/changed-vars {:repo-root repo-root :ref-a ref-a :ref-b ref-b})
         ;; (7) global producer/consumer attribute graph (§28/§29).
@@ -492,7 +503,9 @@
                             (fill-file (keys (:call-out call-graph))))
         ;; (9) declarative seeds (defattr/defsc/…) — edge-(A) suppressed under F4 (§29 data edge).
         decl-macro?     (fn [{:keys [defined-by]}]
-                          (and defined-by (contains? blast/declarative-macro-names (name defined-by))))
+                          (and defined-by
+                               (or (contains? blast/declarative-macro-names (name defined-by))
+                                   (contains? macro-kinds defined-by))))
         declarative-vars (into #{} (comp (filter decl-macro?) (map :sym)) (:vars normalized))
         declarative-seeds (into #{} (filter declarative-vars) (map :sym changed))
         ;; F5 gate-vars: plain `def` DATA registries (call-staleness does not propagate through).

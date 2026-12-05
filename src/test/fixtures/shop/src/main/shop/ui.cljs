@@ -16,3 +16,8 @@
   [this id amount]
   (comp/transact! this [(list 'shop.server/apply-discount
                               {:discount/invoice id :discount/amount amount})]))
+
+(defsc AgeChip [this props]
+  {:query [:invoice/id :invoice/age]
+   :ident :invoice/id}
+  nil)

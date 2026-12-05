@@ -38,21 +38,19 @@
   [raw-or-analysis]
   (or (:analysis raw-or-analysis) raw-or-analysis))
 
-(def ^:private wrapper-ns-aliases
-  "Project I/O-wrapper namespace aliases (§706 macro-aliasing recognition): dataico wraps
-   the datomic client behind `dataico.lib.datomic.api` (and a thin utils layer), so clj-kondo
-   resolves calls to the WRAPPER rather than the underlying sink. We canonicalize the wrapper
-   callee namespace to the real datomic API namespace so sink matching (§20) and the
-   per-var I/O profile see the true I/O boundary. The original (wrapper) namespace is kept
-   in `:to-ns` so the call graph's project scoping (§27.2) is unaffected."
+(def default-sink-ns-aliases
+  "Built-in I/O-wrapper namespace aliases (§706 macro-aliasing recognition). A project that
+   wraps an I/O library behind its own namespace (same fn names) makes clj-kondo resolve calls
+   to the WRAPPER rather than the underlying sink. Canonicalizing the wrapper callee namespace
+   to the real API namespace lets sink matching (§20) and the per-var I/O profile see the true
+   I/O boundary. The original (wrapper) namespace is kept in `:to-ns` so the call graph's
+   project scoping (§27.2) is unaffected.
+
+   These entries are the ones the tool was first calibrated with; a project adds its own
+   through `.blast-radius.edn :sink-ns-aliases` (merged over these). A wrapper whose fn NAMES
+   differ from the library's is registered in the project's sinks file instead."
   '{dataico.lib.datomic.api   datomic.api
     dataico.lib.datomic.utils datomic.api})
-
-(defn- canonical-callee-ns
-  "Returns the canonical callee namespace symbol for a resolved clj-kondo `to` namespace,
-   mapping recognized project I/O wrappers (§706) to their underlying API namespace."
-  [to]
-  (get wrapper-ns-aliases to to))
 
 (defn normalize
   "Normalizes a clj-kondo `raw-or-analysis` (either a full `run!` result or its
@@ -74,9 +72,15 @@
                          `:from`/`:from-var` (caller ns / caller var) are passed through.
      * `:keywords`     - `(:keywords analysis)`, the qualified-keyword occurrences.
      * `:namespace-usages` - `(:namespace-usages analysis)`, passed through (the per-file
-                         alias map `plugins/analyze-forms` resolves macro heads with)."
-  [raw-or-analysis]
+                         alias map `plugins/analyze-forms` resolves macro heads with).
+
+   `opts`: `:sink-ns-aliases` — `{wrapper-ns underlying-ns}` merged over
+   `default-sink-ns-aliases`."
+  ([raw-or-analysis] (normalize raw-or-analysis {}))
+  ([raw-or-analysis {:keys [sink-ns-aliases]}]
   (let [{:keys [var-definitions var-usages keywords namespace-usages]} (analysis-of raw-or-analysis)
+        aliases  (merge default-sink-ns-aliases sink-ns-aliases)
+        canonical-callee-ns (fn [to] (get aliases to to))
         var-defs (vec var-definitions)]
     {:var-defs    var-defs
      :namespace-usages (vec namespace-usages)
@@ -93,7 +97,7 @@
                                        :to     (symbol (str (canonical-callee-ns to))
                                                        (str name))))))
                         var-usages)
-     :keywords    (vec keywords)}))
+     :keywords    (vec keywords)})))
 
 (def ^:private cached-analysis
   "Memoized loader: reads a clj-kondo analysis EDN file (the `{:analysis …}` shape)

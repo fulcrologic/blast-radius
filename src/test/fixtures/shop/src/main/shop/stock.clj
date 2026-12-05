@@ -16,3 +16,8 @@
   "Reads what the export WRITES."
   [e]
   (count (:export/status e)))
+
+(defn note-size
+  "Reads what the notes facade writes."
+  [n]
+  (count (:note/text n)))

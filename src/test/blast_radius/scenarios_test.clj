@@ -217,3 +217,23 @@
               plan    (edn/read-string printed)]
           (is (contains? (syms plan :next) 'shop.export/export-status!))
           (is (= 1 (get-in plan [:counts :affected]))))))))
+
+(deftest project-io-facade-is-a-sink-through-ns-aliases
+  (let [edit [["src/main/shop/notes.clj" "(str s))" "(str s \"!\"))"]]]
+    (testing "an unregistered facade hides the write: the stale caller is not a known writer"
+      (let [n (named (radius "facade-unregistered" edit))]
+        (is (= #{} (n 'shop.notes/add-note!)))
+        (is (not (contains? n 'shop.stock/note-size)))))
+    (testing ":sink-ns-aliases maps the facade namespace onto the library it re-exports"
+      (let [n (named (radius "facade-aliased" edit {:sink-ns-aliases '{shop.db datomic.api}}))]
+        (is (= #{:note/text} (n 'shop.stock/note-size)))))))
+
+(deftest project-declaration-macro-is-read-by-kind
+  (let [edit [["src/main/shop/queries.clj" "{:invoice/age 3})" "{:invoice/age 4})"]]]
+    (testing "an unknown wrapper macro declares nothing"
+      (is (not (contains? (named (radius "wrapper-macro-unknown" edit)) 'shop.ui/AgeChip))))
+    (testing ":declaration-macros reads it as a resolver, across the wire"
+      (let [result (radius "wrapper-macro-declared" edit
+                           {:declaration-macros '{shop.pathom/defquery :resolver}})]
+        (is (= #{:invoice/age} ((named result) 'shop.ui/AgeChip)))
+        (is (= #{'shop.queries/invoice-age} (get-in result [:keywords :invoice/age :producers])))))))

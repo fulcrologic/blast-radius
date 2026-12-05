@@ -133,13 +133,15 @@
    read from that commit, not whatever the working tree happens to be."
   [repo-root ref {:keys [paths] :or {paths ["src"]}}]
   (let [sha (tree-sha repo-root ref)
-        tmp (str (System/getProperty "java.io.tmpdir") "/blast-radius-tree-" sha)]
+        tmp (str (System/getProperty "java.io.tmpdir") "/blast-radius-tree-" sha)
+        sq  (fn [x] (str "'" (str/replace (str x) "'" "'\\''") "'"))]
     (io/make-parents (io/file tmp "x"))
-    (doseq [p paths]
-      (let [cmd (format "git -C %s archive %s -- %s | tar -x -C %s" repo-root ref p tmp)
-            {:keys [exit err]} (shell/sh "bash" "-c" cmd)]
-        (when-not (zero? exit)
-          (throw (ex-info "git archive | tar failed" {:ref ref :path p :err err})))))
+    ;; ONE archive for all paths (a changed-file list can be hundreds of entries).
+    (let [cmd (format "git -C %s archive %s -- %s | tar -x -C %s"
+                      (sq repo-root) (sq ref) (str/join " " (map sq paths)) (sq tmp))
+          {:keys [exit err]} (shell/sh "bash" "-c" (str "set -o pipefail; " cmd))]
+      (when-not (zero? exit)
+        (throw (ex-info "git archive | tar failed" {:ref ref :paths paths :err err}))))
     (let [kondo-cfg (io/file repo-root ".clj-kondo")]
       (when (.exists kondo-cfg)
         (shell/sh "bash" "-c"
@@ -164,13 +166,16 @@
    the per-ref design needs; the result is cached, so the cost is paid once per tree.
 
    `opts`:
-     * `:paths`        - repo-relative subtrees to analyze (default `[\"src\"]`).
+     * `:paths`        - repo-relative subtrees (or individual files) to analyze (default `[\"src\"]`).
      * `:cache-dir`    - where to store `analysis-<tree-sha>.edn` (default `<repo-root>/.blast-radius`).
+     * `:cache-tag`    - optional suffix for the cache file name. REQUIRED when `:paths` is not
+                         the project's usual full path set (e.g. the OLD ref linted for the
+                         changed files only), so a partial analysis never answers for a full one.
      * `:kondo-bin`    - native clj-kondo binary (default `\"clj-kondo\"` on PATH)."
-  [repo-root ref {:keys [paths cache-dir kondo-bin] :or {paths ["src"] kondo-bin "clj-kondo"}}]
+  [repo-root ref {:keys [paths cache-dir cache-tag kondo-bin] :or {paths ["src"] kondo-bin "clj-kondo"}}]
   (let [sha   (tree-sha repo-root ref)
         cdir  (or cache-dir (str repo-root "/.blast-radius"))
-        cfile (io/file cdir (str "analysis-" sha ".edn"))]
+        cfile (io/file cdir (str "analysis-" sha (when cache-tag (str "-" cache-tag)) ".edn"))]
     (if (and sha (.exists cfile))
       (read-cached (.getPath cfile))
       (let [tmp (materialized-tree-dir repo-root ref {:paths paths})]

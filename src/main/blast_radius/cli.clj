@@ -237,6 +237,82 @@
      (reduce-kv (fn [acc sym prof] (update acc sym merge-profile prof)) io-profiles inferred)
      declared*)))
 
+(defn- stamp-roles
+  "Returns `profiles` with the supply-side ROLE flags blast's `:write-path-supply` rule reads
+   (§10): `:writer?` when the var DIRECTLY calls a `:write` sink, `:write-path?` when it
+   forward-reaches one through project call edges. Both come from the T3 `io-profiles` sink
+   match (not the merged profile, whose `:io` a declaration may have overridden) and the
+   project-scoped `call-graph`. Only vars already present in `profiles` are stamped."
+  [profiles io-profiles call-graph]
+  (let [writers (into #{} (keep (fn [[s p]] (when (get-in p [:io :write?]) s))) io-profiles)
+        on-path (into writers (cg/transitive-callers call-graph writers))
+        stamp   (fn [m syms k] (reduce (fn [m s] (if (contains? m s) (assoc-in m [s k] true) m)) m syms))]
+    (-> profiles (stamp writers :writer?) (stamp on-path :write-path?))))
+
+(defn- under-paths?
+  "True when repo-relative `file` lies under one of the analyzed `paths`."
+  [paths file]
+  (boolean (some (fn [p] (let [p (str/replace (str p) #"/+$" "")]
+                           (or (= file p) (str/starts-with? file (str p "/")))))
+                 paths)))
+
+(defn- old-side-profiles
+  "Returns `{:profiles {seed old-profile} :skipped reason?}` — the OLD-ref (`ref-a`) supply
+   profile of every changed var, for blast's `:old-side-supply` rule (§10 supply-side symmetry:
+   a production that DISAPPEARS perturbs its readers just as an appearing one does).
+
+   Only the CHANGED FILES are linted at `ref-a` (clj-kondo resolves callee namespaces from each
+   file's own `ns` form, so sink matching and `:defined-by` hold without the rest of the tree);
+   the result is cached by tree-SHA + file-set, so this adds a small lint, not a second full
+   analysis. Each old profile carries its syntactic `:outputs`, its `:declared-outputs`, and
+   `:coupled?` — whether the OLD var was write-coupled within the old versions of the changed
+   files. An `:added` var gets `{}` (it produced nothing before). A removed/modified var that
+   the old analysis cannot see is left out (unknown). Any failure is non-fatal: `:skipped`
+   carries the reason and is disclosed on the recall frontier."
+  [{:keys [repo-root ref-a cache-dir kondo-bin paths ns-prefixes]} sinks changed]
+  (let [touched (filterv #(contains? #{:removed :modified} (:status %)) changed)
+        files   (into (sorted-set) (comp (map :file) (filter #(under-paths? paths %))) touched)
+        added   (into {} (comp (filter #(= :added (:status %))) (map (fn [c] [(:sym c) {}]))) changed)]
+    (if (empty? files)
+      {:profiles added}
+      (try
+        (let [files    (vec files)
+              norm     (analysis/normalize
+                        (analysis/analyze-ref repo-root ref-a
+                                              (cond-> {:paths     files
+                                                       :cache-tag (str "old-" (Integer/toHexString (hash files)))}
+                                                cache-dir (assoc :cache-dir cache-dir)
+                                                kondo-bin (assoc :kondo-bin kondo-bin))))
+              src-root (analysis/materialized-tree-dir repo-root ref-a {:paths files})
+              io       (fast-symbol-io norm sinks src-root)
+              declared (declared->profiles (plugins/analyze-forms norm {:src-root src-root}))
+              graph    (cg/build-call-graph norm {:ns-prefixes ns-prefixes})
+              profiles (stamp-roles (reduce-kv (fn [acc sym prof] (update acc sym merge-profile prof)) io declared)
+                                    io graph)
+              old-of   (fn [sym]
+                         (when-let [p (get profiles sym)]
+                           (assoc (select-keys p [:outputs :declared-outputs])
+                                  :coupled? (blast/write-coupled?
+                                             p (map profiles (cg/transitive-callers graph #{sym}))))))]
+          {:profiles (into added (keep (fn [{:keys [sym]}] (when-let [p (old-of sym)] [sym p]))) touched)})
+        (catch Throwable t
+          {:profiles added
+           :skipped  (str "old ref " ref-a ": " (or (ex-message t) (.getName (class t))))})))))
+
+(defn- dynamic-keyword-sites
+  "Returns `[{:file :row :var}]` — every runtime keyword-construction site (`(keyword …)`) in
+   the analyzed tree (§6/§25 T1: a keyword built at runtime never joins the attribute graph).
+   `.cljc` usages reported once per language are de-duplicated by position."
+  [normalized]
+  (into []
+        (comp (filter #(contains? '#{clojure.core/keyword cljs.core/keyword} (:to %)))
+              (map (fn [{:keys [filename row col from from-var]}]
+                     {:file filename :row row :col col
+                      :var  (when (and from from-var) (symbol (str from) (str from-var)))}))
+              (distinct)
+              (map #(dissoc % :col)))
+        (:call-usages normalized)))
+
 (defn run
   "Runs the full Blast Radius pipeline against a git repository and writes the
    §23 candidate set to `:out-file`. Returns the path (string) to the written EDN.
@@ -259,7 +335,9 @@
                             the user explicitly asserts unbreakable/out-of-scope (§7 lever 2).
                             Defaults to `{}` ⇒ the complete named set; every exclusion is
                             disclosed on the recall frontier.
-     * `:cached-analysis` - optional path to a cached clj-kondo analysis EDN (§12 fast path)."
+     * `:cached-analysis` - optional path to a cached clj-kondo analysis EDN (§12 fast path).
+     * `:fixes` / `:rules`- optional subsets of `blast/default-fixes` / `blast/default-rules`
+                            (ablation); both default to ALL."
   [opts]
   (let [repo-root       (or (:repo-root opts) (System/getProperty "user.dir"))
         ;; merge order: general defaults < project `.blast-radius.edn` < explicit opts.
@@ -390,6 +468,12 @@
                                                   :outputs          (into (set (:outputs p)) (:minted-keywords rad))
                                                   :declared-outputs (into (set (:declared-outputs p)) (:minted-keywords rad))})))
                           effective)
+        ;; (9.7) supply-side ROLE flags (§10): who writes / is on a write path. Stamped last so
+        ;; neither a declaration's `:io` nor the RAD registry merge can mask the T3 sink match.
+        effective       (stamp-roles effective io-profiles call-graph)
+        ;; (9.8) OLD-ref supply of the changed vars (§10 supply-side symmetry; changed files only).
+        old-side        (when (contains? (or (:rules opts) blast/default-rules) :old-side-supply)
+                          (old-side-profiles (assoc opts :ref-a ref-a) sinks changed))
         ;; (10) blast radius generation (§23/§24/§25/§27).
         result          (blast/blast-radius {:changed         changed
                                              :call-graph      call-graph
@@ -399,6 +483,11 @@
                                              :dictionary      dictionary
                                              :trust-list      trust-list
                                              :fixes           (:fixes opts)
+                                             :rules           (:rules opts)
+                                             :old-profiles    (:profiles old-side)
+                                             :frontier        (cond-> {:dynamic-keyword-sites (dynamic-keyword-sites normalized)
+                                                                       :sink-namespaces       (into #{} (keep namespace) (keys sinks))}
+                                                                (:skipped old-side) (assoc :old-side-skipped (:skipped old-side)))
                                              :declarative-seeds declarative-seeds
                                              :gate-vars       gate-vars})
         ;; Record the actual refs in the run metadata (audit/idempotence). RAD collisions are a
@@ -410,7 +499,8 @@
         affected        (count (:candidates result))
         collisions      (:collisions result)]
     (with-open [w (jio/writer out)]
-      (binding [*out* w]
+      (binding [*out* w
+                *print-namespace-maps* false]
         (pprint/pprint result)))
     (println "Blast Radius:" ref-a ".." ref-b)
     (when (seq collisions)
@@ -429,6 +519,9 @@
     (println "Affected files:" affected
              (str "(named couplings " (get-in result [:run :named-count])
                   ", trust-list excluded " (get-in result [:run :trust-list-excluded]) ")"))
+    (when (seq (get-in result [:run :named-by-hop]))
+      (println "Couplings by derivation hop:"
+               (str/join ", " (map (fn [[h n]] (str "hop " h ": " n)) (get-in result [:run :named-by-hop])))))
     (println "Recall frontier (§23/§25):")
     (run! (fn [line] (println "  -" (str line))) frontier)
     (.getPath out)))

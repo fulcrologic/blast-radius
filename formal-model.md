@@ -505,3 +505,23 @@ Concrete issues, most to least serious:
 (dynamic/stringly/ordering), ¬A4 (cross-process pre-stitch), ¬A5 (pre-macro), O4 (dynamic
 tx-data), resolver attribute-aliasing, and (meta) coupling via unregistered sinks. With
 those six classes on `F`, T1 stands.
+
+---
+
+## 7. Implementation conformance
+
+How the rules of §2 map onto `blast-radius.blast/fixpoint-reach` (design §30). "Rule" names
+are the `:rules` / `:fixes` switches that ablate each line.
+
+| Model | Implementation | Status |
+|---|---|---|
+| `SRC(v,K)` (§1.3) | `producer?` for reached vars; `write-coupled?` for changed vars (rule `:write-path-supply`) | conforms — previously gated on the T4 `:source?` flag (calls a *read* sink), which is not `SRC` |
+| (R0) seed | `Δ.changed` from `changed/changed-vars` | conforms |
+| (RA) from `x ∈ Δ.changed` and their callers | `:call` tasks, F4/F5-gated | conforms |
+| (RA) from data-reached `x` | not applied | **bounded** — disclosed on `F` every run (design §30.4) |
+| (RB) `K ∈ ΔK`, modified/appeared producers | `seed-supply` `:supply` | conforms |
+| (RB) `K ∈ ΔK`, **disappeared** producers | `seed-supply` from the `ref-a` profile (rule `:old-side-supply`) | conforms — previously absent |
+| (RB′) from data-reached `x` | `:supply` tasks (the cascade) | conforms |
+| (RB′) from call-reached `x` | `:supply` tasks (rule `:stale-producers`) | conforms — previously absent |
+| T2 witness | `:hop`, `:stale-via`, `:via-keywords`, `:keywords {K {:producers …}}`, per-file `:change` origins | conforms — previously only `:via-keywords` |
+| Issue 1 (any edit perturbs every `K` the var sources) | unchanged over-approximation; the §19 delta (`:appeared`/`:disappeared`/`:retained`) orders it | slack, ranked |

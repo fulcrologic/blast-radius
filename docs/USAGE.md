@@ -77,6 +77,29 @@ Place at the repo root; merged under CLI flags. Keys mirror the flags:
  :sinks-file    ".blast-radius/sinks.edn"}        ; optional; defaults to the bundled registry
 ```
 
+Two further keys are for ablation/calibration (both default to *everything on*):
+
+```clojure
+{:fixes #{:f1 :f2 :f3 :f4 :f5}                                   ; structural false-edge eliminations
+ :rules #{:write-path-supply :stale-producers :old-side-supply}} ; supply-side role rules (design §30)
+```
+
+Drop a key to measure what that rule costs or buys on your tree — e.g. `:rules` without
+`:stale-producers` stops a stale caller (a writer or resolver whose *callee* changed) from
+re-deriving its supply.
+
+## Reading the output
+
+- `:changes` — each changed var once: `:write-coupled?` (is it on the supply side of the data
+  edge?) and `:supply` — the keywords whose production this change made `:appeared`,
+  `:disappeared`, or left `:retained`.
+- `:keywords` — each perturbed keyword once: `:producers` (who perturbed it), `:hop`, `:delta`.
+- `:candidates` — one per affected file; `:change` is the changed var(s) that file is reachable
+  from; each `:affects` entry has `:via-keywords`, `:stale-via` (call coupling), `:hop`, `:rank`.
+- `:run :recall-frontier` — what this run could not see. Besides the standing classes it lists
+  the dynamic-keyword sites inside this change's radius, the registered sink namespaces, and
+  any changed var that constructs keywords but was treated as a pure reader.
+
 ## Performance
 
 The static analysis is done at the **tree of the NEW ref** (faithful per-commit) and cached by
@@ -85,6 +108,9 @@ tree.
 
 - **Cold** (new tree): ~80s on dataico (≈3,800 files) — dominated by native clj-kondo.
 - **Warm** (analysis cache hit, same tree): ~16s.
+
+The old ref is linted too, but only for the **changed files** (to see productions that
+disappeared), and that result is cached by tree-SHA + file set.
 
 (A future derived-artifact cache — graph/index/dictionary/profiles by tree-SHA — would take warm
 runs to ~2s and make a pure-bb warm-query front-end attractive.)

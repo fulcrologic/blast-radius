@@ -74,14 +74,36 @@ On dataico (~3,800 files): **cold ≈80s, warm ≈16s** (analysis cache hit).
 ## Output
 
 ```clojure
-{:run {:refs […] :named-count N :trust-list-excluded M :recall-frontier [...]}
- :candidates [{:change {…} :file "…"
-               :affects [{:target-sym … :file … :via-keywords #{…} :rank … :rank-why {…}} …]}
+{:run {:refs […] :named-count N :named-by-hop {1 n, 2 m} :trust-list-excluded M :recall-frontier [...]}
+ :changes  [{:sym … :file … :status :modified :write-coupled? true
+             :supply {:appeared #{…} :disappeared #{…} :retained #{…}}} …]
+ :keywords {:invoice/total {:producers #{…} :hop 0 :delta :retained} …}
+ :candidates [{:change [{…}] :file "…"
+               :affects [{:target-sym … :file … :via-keywords #{…} :stale-via #{…} :hop 1
+                          :rank … :rank-why {…}} …]}
               …]}
 ```
 
-Each candidate is an affected file with its couplings, the connecting keyword(s), and a local
-rank for triage (ranking orders the set; it never removes).
+Each candidate is an affected file with its couplings and a local rank for triage (ranking
+orders the set; it never removes). Every coupling carries **why it was named**, so a reviewer
+or LLM can adjudicate it without re-deriving the graph:
+
+- `:via-keywords` — the connecting keyword(s); top-level `:keywords` says who perturbed each
+  one and whether this change made that production **appear**, **disappear**, or only edited it.
+- `:stale-via` — for a call-coupled target, the changed/stale callee(s) it depends on.
+- `:hop` — derivation depth (1 = directly coupled to a change). Adjudicate hop 1 first; a
+  hop-2 coupling only matters if the hop-1 node it came through is really affected.
+- a candidate's `:change` — only the changed vars that file is actually reachable from.
+
+## Development
+
+```bash
+clojure -M:test      # unit tests + end-to-end recall scenarios (needs git and clj-kondo on PATH)
+```
+
+The end-to-end scenarios (`src/test/blast_radius/scenarios_test.clj`) build a small fixture app
+in a throwaway git repo, commit one change at a time, and assert which vars the real pipeline
+names and through which keyword — the recall benchmark of design §15.10.
 
 ## Documentation
 

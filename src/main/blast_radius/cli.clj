@@ -20,6 +20,7 @@
    [blast-radius.keyword-index :as ki]
    [blast-radius.plugins :as plugins]
    [blast-radius.plugins.rad-resolvers :as rr]
+   [blast-radius.review :as review]
    [clojure.edn :as edn]
    [clojure.java.io :as jio]
    [clojure.java.shell :as shell]
@@ -617,41 +618,66 @@
     (run! (fn [line] (println "  -" (str line))) frontier)
     (.getPath out)))
 
+(defn- flag-pairs
+  "Returns `{:flag value}` for the `--flag value` pairs in `args`."
+  [args]
+  (into {}
+        (comp (partition-all 2)
+              (keep (fn [[k v]]
+                      (when (and k (str/starts-with? (str k) "--"))
+                        [(keyword (subs (str k) 2)) v]))))
+        args))
+
+(defn review-command
+  "`blast-radius review [<blast-radius.edn>] [--verdicts verdicts.edn] [--batch n]` — prints the
+   verdict-gated review plan (`blast-radius.review/plan`) as EDN: the candidates to adjudicate
+   next, those waiting on an open verdict, and those every path to which has been judged
+   `:clear`. The verdicts file is an EDN map `{var-sym :affected|:clear}`. Returns the plan."
+  [args]
+  (let [positional (take-while #(not (str/starts-with? (str %) "--")) args)
+        pairs      (flag-pairs (drop (count positional) args))
+        plan       (review/plan-files (or (first positional) (:out-file default-opts))
+                                      (:verdicts pairs)
+                                      (cond-> {} (:batch pairs) (assoc :batch (parse-long (:batch pairs)))))]
+    (binding [*print-namespace-maps* false]
+      (pprint/pprint plan))
+    plan))
+
 (defn -main
   "CLI entry point. Usage:
 
      blast-radius <A>..<B>            # compare two refs (e.g. $(git merge-base main HEAD)..HEAD)
      blast-radius <commit>            # a single commit (expands to <commit>^..<commit>)
      blast-radius <range> [--flags]
+     blast-radius review [<blast-radius.edn>] [--verdicts f.edn] [--batch n]
 
    Repo defaults to the CURRENT DIRECTORY; project config is read from `.blast-radius.edn`.
    Flags (`--key value`): `--repo-root`, `--out-file`, `--paths a,b`, `--ns-prefixes a,b`,
-   `--cache-dir`, `--kondo-bin`, `--cached-analysis`, and the trust-list (§7 lever 2):
+   `--cache-dir`, `--kondo-bin`, `--cached-analysis`, `--extra-rules reader-callers,wire-writes`,
+   and the trust-list (§7 lever 2):
    `--trust-keywords :a/b,:c/d`, `--trust-vars ns/x,ns/y`, `--trust-namespaces a.b,c.d`."
   [& args]
-  (let [positional (remove #(str/starts-with? (str %) "--") (take-while #(not (str/starts-with? (str %) "--")) args))
-        flag-args  (drop (count positional) args)
-        pairs      (into {}
-                         (comp (partition-all 2)
-                               (keep (fn [[k v]]
-                                       (when (and k (str/starts-with? (str k) "--"))
-                                         [(keyword (subs (str k) 2)) v]))))
-                         flag-args)
-        csv->vec  (fn [s] (when s (mapv str/trim (str/split s #","))))
-        csv->set  (fn [s f] (when s (into #{} (map (comp f str/trim)) (str/split s #","))))
-        range-arg (first positional)
-        refs      (cond
-                    (and range-arg (str/includes? range-arg "..")) (str/split range-arg #"\.\.+")
-                    range-arg                                       [:commit range-arg])
-        trust     (cond-> {}
-                    (:trust-keywords pairs)   (assoc :keywords   (csv->set (:trust-keywords pairs) #(keyword (subs % 1))))
-                    (:trust-vars pairs)       (assoc :vars       (csv->set (:trust-vars pairs) symbol))
-                    (:trust-namespaces pairs) (assoc :namespaces (csv->set (:trust-namespaces pairs) identity)))
-        opts      (cond-> (dissoc pairs :trust-keywords :trust-vars :trust-namespaces)
-                    (:ns-prefixes pairs) (update :ns-prefixes csv->vec)
-                    (:paths pairs)       (update :paths csv->vec)
-                    (= :commit (first refs)) (assoc :commit (second refs))
-                    (and refs (not= :commit (first refs))) (assoc :ref-a (first refs) :ref-b (second refs))
-                    (seq trust)          (assoc :trust-list trust))]
-    (run opts)
-    (shutdown-agents)))
+  (if (= "review" (first args))
+    (review-command (rest args))
+    (let [positional (remove #(str/starts-with? (str %) "--") (take-while #(not (str/starts-with? (str %) "--")) args))
+          flag-args  (drop (count positional) args)
+          pairs      (flag-pairs flag-args)
+          csv->vec  (fn [s] (when s (mapv str/trim (str/split s #","))))
+          csv->set  (fn [s f] (when s (into #{} (map (comp f str/trim)) (str/split s #","))))
+          range-arg (first positional)
+          refs      (cond
+                      (and range-arg (str/includes? range-arg "..")) (str/split range-arg #"\.\.+")
+                      range-arg                                       [:commit range-arg])
+          trust     (cond-> {}
+                      (:trust-keywords pairs)   (assoc :keywords   (csv->set (:trust-keywords pairs) #(keyword (subs % 1))))
+                      (:trust-vars pairs)       (assoc :vars       (csv->set (:trust-vars pairs) symbol))
+                      (:trust-namespaces pairs) (assoc :namespaces (csv->set (:trust-namespaces pairs) identity)))
+          opts      (cond-> (dissoc pairs :trust-keywords :trust-vars :trust-namespaces)
+                      (:ns-prefixes pairs) (update :ns-prefixes csv->vec)
+                      (:paths pairs)       (update :paths csv->vec)
+                      (:extra-rules pairs) (update :extra-rules csv->set keyword)
+                      (= :commit (first refs)) (assoc :commit (second refs))
+                      (and refs (not= :commit (first refs))) (assoc :ref-a (first refs) :ref-b (second refs))
+                      (seq trust)          (assoc :trust-list trust))]
+      (run opts)))
+  (shutdown-agents))

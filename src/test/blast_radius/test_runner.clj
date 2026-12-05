@@ -3,12 +3,14 @@
   (:require
    [blast-radius.blast-test]
    [blast-radius.io-test]
+   [blast-radius.review-test]
    [blast-radius.scenarios-test]
    [clojure.test :as t]))
 
 (defn -main
   "Runs every test namespace and exits non-zero on any failure or error."
   [& _]
-  (let [result (t/run-tests 'blast-radius.blast-test 'blast-radius.io-test 'blast-radius.scenarios-test)]
+  (let [result (t/run-tests 'blast-radius.blast-test 'blast-radius.io-test
+                            'blast-radius.review-test 'blast-radius.scenarios-test)]
     (shutdown-agents)
     (System/exit (if (t/successful? result) 0 1))))

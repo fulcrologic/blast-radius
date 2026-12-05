@@ -12,6 +12,7 @@
    Requires `git` and the native `clj-kondo` binary on PATH (as the tool itself does)."
   (:require
    [blast-radius.cli :as cli]
+   [blast-radius.review :as review]
    [clojure.edn :as edn]
    [clojure.java.io :as io]
    [clojure.java.shell :as shell]
@@ -195,3 +196,24 @@
     (testing "with :wire-writes the server code reading the params is named"
       (let [n (named (radius "wire-on" edit {:extra-rules #{:wire-writes}}))]
         (is (= #{:discount/amount} (n 'shop.server/apply-discount)))))))
+
+(deftest review-plan-gates-fan-out-on-verdicts
+  (let [result (radius "review-plan" [[invoice ":invoice/status :open}" ":invoice/status :draft}"]]
+                       {:extra-rules #{:reader-callers}})
+        syms   (fn [plan k] (set (map #(if (map? %) (:target-sym %) %) (get plan k))))]
+    (testing "first ask about what is directly coupled to the change"
+      (let [plan (review/plan result)]
+        (is (contains? (syms plan :next) 'shop.export/status-of))
+        (is (every? #(= 1 (:hop %)) (:next plan)))
+        (is (contains? (syms plan :pending) 'shop.stock/export-size))))
+    (testing "a reader judged :clear makes everything named only through it skippable"
+      (let [plan (review/plan result {'shop.export/status-of :clear})]
+        (is (= #{'shop.export/export-status! 'shop.stock/export-size} (syms plan :pruned)))))
+    (testing "the CLI subcommand reads the result and verdict files"
+      (let [out      (str (io/file *repo* ".blast-radius" "review-plan.edn"))
+            verdicts (str (io/file *repo* ".blast-radius" "verdicts.edn"))]
+        (spit verdicts (pr-str {'shop.export/status-of :affected}))
+        (let [printed (with-out-str (cli/review-command [out "--verdicts" verdicts "--batch" "50"]))
+              plan    (edn/read-string printed)]
+          (is (contains? (syms plan :next) 'shop.export/export-status!))
+          (is (= 1 (get-in plan [:counts :affected]))))))))

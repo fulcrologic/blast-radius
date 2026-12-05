@@ -97,8 +97,14 @@
      :old-side-supply — §10 supply-side SYMMETRY: a production that DISAPPEARS (deleted
             writer/resolver, or a surviving var that stops producing K) perturbs K's readers
             exactly as an appearing one does. The old (`ref-a`) profile of every changed var is
-            supplied as `:old-profiles`; its produced keywords join the seed supply."
-  #{:write-path-supply :stale-producers :old-side-supply})
+            supplied as `:old-profiles`; its produced keywords join the seed supply.
+     :state-supply — SHARED MUTABLE STATE is a data edge. A `def`-held atom / ref / agent /
+            volatile, or a var that is rebound (`binding`, `with-redefs`, `alter-var-root`),
+            couples the vars that MUTATE it to the vars that READ it with no call path and
+            no keyword between them. Applied where profiles are built (`blast-radius.cli`):
+            a mutator writes the key `:state.<ns>/<var>` and is a writer; every var that
+            references the state var reads that key. From there it is ordinary edge (B)."
+  #{:write-path-supply :stale-producers :old-side-supply :state-supply})
 
 (def optional-rules
   "Role rules that are implemented but OFF by default, because their effect on named-set size

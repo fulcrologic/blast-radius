@@ -15,6 +15,7 @@
    [blast-radius.call-graph :as cg]
    [blast-radius.changed :as changed]
    [blast-radius.dictionary :as dict]
+   [blast-radius.forms :as forms]
    [blast-radius.infer :as infer]
    [blast-radius.io :as bio]
    [blast-radius.keyword-index :as ki]
@@ -109,9 +110,58 @@
 (defn- io-options
   "Returns the `fast-symbol-io` opts implied by run `opts`: fix `:f6` (query-position keywords
    are reads) and the project's `:component-macros`."
-  [{:keys [fixes component-macros]}]
-  (cond-> {:query-reads? (contains? (or fixes blast/default-fixes) :f6)}
-    (seq component-macros) (assoc :component-macros (into #{} (map name) component-macros))))
+  [{:keys [fixes component-macros state-mutators] :as opts}]
+  (cond-> {:query-reads?  (contains? (or fixes blast/default-fixes) :f6)
+           :state-supply? (contains? (effective-rules opts) :state-supply)}
+    (seq component-macros) (assoc :component-macros (into #{} (map name) component-macros))
+    (seq state-mutators)   (assoc :state-mutators (into #{} (map name) state-mutators))))
+
+(defn state-key
+  "Returns the edge-(B) key standing for the mutable state held in var `sym`
+   (`app.cache/store` -> `:state.app.cache/store`). Shared state couples its writers to its
+   readers exactly as a persisted attribute does, so it travels the same data edge under a
+   keyword that cannot collide with a domain attribute."
+  [sym]
+  (keyword (str "state." (namespace sym)) (name sym)))
+
+(defn- stamp-state
+  "Returns `profiles` with shared-state coupling added (rule `:state-supply`, design §32.2).
+   `state-syms` is `{caller #{symbol-as-written}}` — what each var mutates or rebinds, from
+   the classifier. Each such symbol is resolved through the caller's own var-usages; when it
+   names a var of this project, that var is STATE: every var that mutates it writes
+   `(state-key var)` (and is a writer, `:io :write?`), and every var that references it reads
+   that key."
+  [profiles state-syms call-usages]
+  (if (empty? state-syms)
+    profiles
+    (let [target  (fn [{:keys [to-ns callee]}] (symbol (str to-ns) (str callee)))
+          writes  (reduce (fn [acc u]
+                            (let [caller (usage-caller u)
+                                  want   (get state-syms caller)
+                                  t      (target u)]
+                              (if (and want (contains? profiles t) (some want (written-syms u)))
+                                (update acc caller (fnil conj #{}) t)
+                                acc)))
+                          {} call-usages)
+          state?  (into #{} (mapcat val) writes)
+          reads   (reduce (fn [acc u]
+                            (let [caller (usage-caller u)
+                                  t      (target u)]
+                              (if (and caller (contains? state? t) (contains? profiles caller))
+                                (update acc caller (fnil conj #{}) (state-key t))
+                                acc)))
+                          {} call-usages)
+          tag     (fn [p ks] (update p :provenance merge (zipmap ks (repeat #{:state}))))]
+      (as-> profiles $
+        (reduce-kv (fn [ps caller ks] (update ps caller #(-> % (update :reads into ks) (tag ks)))) $ reads)
+        (reduce-kv (fn [ps caller vars]
+                     (let [ks (into #{} (map state-key) vars)]
+                       (update ps caller #(-> %
+                                              (update :outputs into ks)
+                                              (assoc :state-writes ks)
+                                              (assoc-in [:io :write?] true)
+                                              (tag ks)))))
+                   $ writes)))))
 
 (defn- fast-symbol-io
   "Returns `{var-sym profile}` in the §17 shape `blast-radius.io/symbol-io` produces,
@@ -151,10 +201,16 @@
                                      (subvec lines (min (dec row) (count lines))
                                              (min end (count lines))))]
                          (when (seq slice) (str/join "\n" slice))))
-         roles-of    (fn [{:keys [sym] :as var-def} extra]
+         ;; `::k` / `::alias/k` resolve through the var's namespace and its file's aliases.
+         aliases     (reduce (fn [m {:keys [filename alias to]}]
+                               (cond-> m (and alias to) (assoc-in [filename alias] to)))
+                             {} (:namespace-usages normalized))
+         roles-of    (fn [{:keys [sym ns filename] :as var-def} extra]
                        (if-let [src (source-of var-def)]
                          (bio/classify-roles src (merge {:query-reads?     query-reads?
+                                                         :auto-resolve     (bio/auto-resolver ns (get aliases filename))
                                                          :component-macros component-macros
+                                                         :state-mutators   (:state-mutators opts)
                                                          :pattern-heads    (get-in patterns [sym :heads])}
                                                         extra))
                          {:inputs #{} :outputs #{} :reads #{}}))
@@ -171,26 +227,31 @@
                           :source?    (:source? io*)
                           :provenance (zipmap kws (repeat #{:syntactic}))}))
          pattern-vars (volatile! #{})
+         state-syms   (volatile! {})
          profiles    (persistent!
                       (reduce
                        (fn [acc {:keys [sym] :as var-def}]
                          (let [roles (roles-of var-def nil)]
                            (when-let [syms (seq (:pattern-syms roles))]
                              (vswap! pattern-vars into (keep (get-in patterns [sym :refs] {})) syms))
+                           (when (seq (:state-syms roles))
+                             (vswap! state-syms assoc sym (:state-syms roles)))
                            (assoc! acc sym (profile var-def roles))))
                        (transient {})
                        (:vars normalized)))]
      ;; second pass: a `def` used as a sink's pattern holds a pattern, not data
-     (if (empty? @pattern-vars)
-       profiles
-       (reduce
-        (fn [acc {:keys [sym] :as var-def}]
-          (if (contains? @pattern-vars sym)
-            (assoc acc sym (assoc (profile var-def (roles-of var-def {:pattern-var? true}))
-                                  :pattern-var? true))
-            acc))
-        profiles
-        (:vars normalized))))))
+     (cond-> (if (empty? @pattern-vars)
+               profiles
+               (reduce
+                (fn [acc {:keys [sym] :as var-def}]
+                  (if (contains? @pattern-vars sym)
+                    (assoc acc sym (assoc (profile var-def (roles-of var-def {:pattern-var? true}))
+                                          :pattern-var? true))
+                    acc))
+                profiles
+                (:vars normalized)))
+       ;; shared mutable state: its mutators write it, everything referencing it reads it
+       (get opts :state-supply? true) (stamp-state @state-syms call-usages)))))
 
 (def ^:private default-opts
   "General defaults (project-specifics come from `<repo-root>/.blast-radius.edn`)."
@@ -256,17 +317,19 @@
    (so a historical commit's rows match its analysis), or `repo-root` when a `:cached-analysis`
    is supplied (then re-reads come from the working tree)."
   [{:keys [repo-root cached-analysis ref-b cache-dir kondo-bin paths] :as opts}]
+  ;; `forms/augment` gives top-level forms that define no var (defmethod, extend-type,
+  ;; registrations) a pseudo-var and attributes caller-less usages to their enclosing var.
   (if (and cached-analysis (.exists (jio/file cached-analysis)))
-    {:normalized (analysis/normalize (analysis/read-cached cached-analysis) opts)
+    {:normalized (forms/augment (analysis/normalize (analysis/read-cached cached-analysis) opts) repo-root)
      :src-root   repo-root}
-    {:normalized (analysis/normalize
-                  (analysis/analyze-ref repo-root ref-b (cond-> {}
-                                                          cache-dir (assoc :cache-dir cache-dir)
-                                                          kondo-bin (assoc :kondo-bin kondo-bin)
-                                                          paths     (assoc :paths paths)))
-                  opts)
-     ;; ensure the ref-b tree exists (idempotent) and re-read source from it.
-     :src-root   (analysis/materialized-tree-dir repo-root ref-b {:paths (or paths ["src"])})}))
+    (let [raw      (analysis/analyze-ref repo-root ref-b (cond-> {}
+                                                           cache-dir (assoc :cache-dir cache-dir)
+                                                           kondo-bin (assoc :kondo-bin kondo-bin)
+                                                           paths     (assoc :paths paths)))
+          ;; ensure the ref-b tree exists (idempotent) and re-read source from it.
+          src-root (analysis/materialized-tree-dir repo-root ref-b {:paths (or paths ["src"])})]
+      {:normalized (forms/augment (analysis/normalize raw opts) src-root)
+       :src-root   src-root})))
 
 (defn- declared->profiles
   "Adapts the T5 DECLARED profile map (`{sym {:outputs :source? :io :type :declares-keyword}}`)
@@ -362,13 +425,15 @@
       {:profiles added}
       (try
         (let [files    (vec files)
-              norm     (analysis/normalize
-                        (analysis/analyze-ref repo-root ref-a
-                                              (cond-> {:paths files}
-                                                cache-dir (assoc :cache-dir cache-dir)
-                                                kondo-bin (assoc :kondo-bin kondo-bin)))
-                        opts)
               src-root (analysis/materialized-tree-dir repo-root ref-a {:paths files})
+              norm     (-> (analysis/analyze-ref repo-root ref-a
+                                                 (cond-> {:paths files}
+                                                   cache-dir (assoc :cache-dir cache-dir)
+                                                   kondo-bin (assoc :kondo-bin kondo-bin)))
+                           (analysis/normalize opts)
+                           (forms/augment src-root))
+              norm     (update norm :call-usages
+                               #(into [] (remove (:registrations (forms/dispatch-edges norm opts))) %))
               io       (fast-symbol-io norm sinks src-root (io-options opts))
               declared (declared->profiles (plugins/analyze-forms norm {:src-root    src-root
                                                                         :macro-kinds (:declaration-macros opts)}))
@@ -421,9 +486,21 @@
         ;;     an explicit :cached-analysis still overrides). `src-root` is where the pipeline
         ;;     re-reads source (the materialized ref-b tree) so forms/rows match the analysis.
         {:keys [normalized src-root]} (load-analysis (assoc opts :ref-b ref-b))
+        ;; (1.5) dynamic dispatch (§32.1): a multimethod calls its methods, a protocol fn its
+        ;; implementations, a configured dispatcher what is registered with it. A `defmethod`
+        ;; registration is NOT a call of the multimethod, so those usages are dropped.
+        dispatch        (forms/dispatch-edges normalized opts)
+        normalized      (update normalized :call-usages #(into [] (remove (:registrations dispatch)) %))
+        project-sym?    (fn [s] (let [n (or (namespace s) (str s))]
+                                  (boolean (some #(str/starts-with? n %) ns-prefixes))))
         ;; (2) call graph scoped to ns-prefixes, UNION synthetic CUD edges (§22.1, optional).
         base-graph      (cg/build-call-graph normalized {:ns-prefixes ns-prefixes})
-        synthetic       (plugins/synthetic-edges {:base-clj-path (resolve-path src-root base-clj-path)})
+        synthetic       (concat
+                         (plugins/synthetic-edges {:base-clj-path (resolve-path src-root base-clj-path)})
+                         ;; `:from` CALLS `:to`: dispatcher -> member
+                         (for [{:keys [from to]} (:edges dispatch)
+                               :when (and (project-sym? from) (project-sym? to))]
+                           {:from from :to to}))
         call-graph      (reduce
                          (fn [g {:keys [from to]}]
                            (-> g

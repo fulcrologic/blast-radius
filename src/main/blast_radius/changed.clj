@@ -20,9 +20,12 @@
    (a caller is stale because its callee changed) is Tool 6's job and falls out of
    call-edge reachability for free — we do not duplicate transitive-hash machinery here."
   (:require
+   [blast-radius.forms :as forms]
    [clojure.java.shell :as shell]
    [clojure.set :as set]
    [clojure.string :as str]
+   [rewrite-clj.node :as n]
+   [rewrite-clj.parser :as p]
    [rewrite-clj.zip :as z])
   (:import
    (java.nio.charset StandardCharsets)
@@ -157,6 +160,28 @@
             :else
             (do (.append result ch) (recur (inc i) result))))))))
 
+(defn- drop-comment-nodes
+  "Returns rewrite-clj `node` with every `;` comment and `#_` discard removed, recursively.
+   A comment is replaced by a newline so the tokens around it stay separated."
+  [node]
+  (if (n/inner? node)
+    (n/replace-children
+     node
+     (into []
+           (comp (remove #(= :uneval (n/tag %)))
+                 (map #(if (= :comment (n/tag %)) (n/newlines 1) (drop-comment-nodes %))))
+           (n/children node)))
+    node))
+
+(defn strip-comments
+  "Returns `src-string` without `;` comments and `#_` discarded forms — text the reader never
+   sees, so a change confined to it cannot change behavior. Returns the input unchanged when
+   it does not parse (a conservative over-trigger)."
+  [src-string]
+  (try
+    (n/string (drop-comment-nodes (p/parse-string-all src-string)))
+    (catch Exception _ src-string)))
+
 (defn- sha256
   "Returns the hex SHA-256 digest of `s` (UTF-8), or nil when `s` is nil."
   [^String s]
@@ -166,11 +191,11 @@
       (apply str (map #(format "%02x" %) hash-bytes)))))
 
 (defn normalize-content
-  "Returns a stable hash of `src-string` after stripping `def*` docstrings and collapsing
-   all whitespace runs to a single space.
+  "Returns a stable hash of `src-string` after stripping comments, `#_` discards and `def*`
+   docstrings and collapsing all whitespace runs to a single space.
 
    This is the change-trigger primitive of §19: two source texts that differ only in
-   docstrings or formatting hash EQUAL (so they do NOT trigger a blast radius), while any
+   comments, docstrings or formatting hash EQUAL (so they do NOT trigger a blast radius), while any
    change to the actual body hashes DIFFERENTLY. Pure; no git/IO/eval required.
 
    Returns nil for nil input. On a normalization failure it falls back to hashing the
@@ -178,7 +203,8 @@
   [src-string]
   (when src-string
     (let [normalized (try
-                       (-> (remove-docstring-from-def src-string)
+                       (-> (strip-comments src-string)
+                           remove-docstring-from-def
                            (str/replace #"\s+" " ")
                            str/trim)
                        (catch Exception _ src-string))]
@@ -241,72 +267,21 @@
 ;; Positional var extraction (rewrite-clj) + diff-hunk line ranges
 ;; =============================================================================
 
-(def ^:private def-head?
-  "Predicate over a top-level head symbol: true for the `def*` family that introduces a
-   named var whose body we want to track (defn/defn-/def/>defn/>defn-/defmethod/defmacro…)."
-  (fn [sym]
-    (and (symbol? sym)
-         (let [n (name sym)]
-           (or (str/starts-with? n "def")
-               (str/starts-with? n ">def"))))))
-
-(defn- top-level-name
-  "Returns the defined-name symbol of a top-level `def*` form `zloc`, or nil if the
-   second element is not a plain symbol (e.g. anonymous/odd forms)."
-  [zloc]
-  (let [name-loc (some-> zloc z/down z/right)]
-    (when name-loc
-      (let [s (try (z/sexpr name-loc) (catch Exception _ nil))]
-        (when (symbol? s) s)))))
-
-(defn- ns-name-of
-  "Returns the namespace name symbol declared by the `ns` form in `src-string`, or nil.
-   Read positionally with rewrite-clj so namespaced keywords / reader conditionals in the
-   body never break extraction."
-  [src-string]
-  (try
-    (loop [loc (z/of-string src-string {:track-position? true})]
-      (when (and loc (not (z/end? loc)))
-        (if (and (z/list? loc)
-                 (= 'ns (some-> loc z/down z/sexpr)))
-          (let [nm (some-> loc z/down z/right z/sexpr)]
-            (when (symbol? nm) nm))
-          (recur (z/right loc)))))
-    (catch Exception _ nil)))
-
 (defn var-defs-of
-  "Returns a vector of `{:name :sym :row :end-row :src}` for every top-level `def*` var in
-   `src-string`, using rewrite-clj POSITIONAL parsing (no eval, version-independent — §19
-   step 2). `:sym` is fully qualified by the file's `ns` when present. `:src` is the exact
-   source slice of the form, used for normalized comparison.
+  "Returns a vector of `{:name :sym :row :end-row :src :pseudo?}` for every top-level form in
+   `src-string` that a change can be attributed to, using rewrite-clj POSITIONAL parsing (no
+   eval, version-independent — §19 step 2): each `def*` var, and — as a PSEUDO-VAR named by
+   `blast-radius.forms` — each form that defines no var but runs at load time (`defmethod`,
+   `extend-type`, a top-level registration call, the `ns` form). `:sym` is fully qualified by
+   the file's `ns` when present. `:src` is the exact source slice of the form, used for
+   normalized comparison.
 
    Returns [] when `src-string` is nil or unparseable (added/removed files are handled by
    the caller from the presence/absence of these maps)."
   [src-string]
-  (if (str/blank? src-string)
-    []
-    (let [the-ns (ns-name-of src-string)]
-      (try
-        (loop [loc (z/of-string src-string {:track-position? true})
-               acc (transient [])]
-          (if (or (nil? loc) (z/end? loc))
-            (persistent! acc)
-            (let [head (when (z/list? loc) (some-> loc z/down z/sexpr))
-                  acc' (if (and (def-head? head) (top-level-name loc))
-                         (let [nm  (top-level-name loc)
-                               m   (meta (z/node loc))
-                               row (:row m)
-                               er  (:end-row m)]
-                           (conj! acc {:name    nm
-                                       :sym     (if the-ns
-                                                  (symbol (str the-ns) (name nm))
-                                                  nm)
-                                       :row     row
-                                       :end-row er
-                                       :src     (z/string loc)}))
-                         acc)]
-              (recur (z/right loc) acc'))))
-        (catch Exception _ [])))))
+  (let [forms (forms/top-level-forms src-string)]
+    (mapv #(select-keys % [:name :sym :row :end-row :src :pseudo?])
+          (forms/named-forms (forms/ns-name-of forms) forms))))
 
 (def ^:private hunk-header-re
   "Matches a unified-diff hunk header `@@ -a,b +c,d @@`, capturing the NEW-side start line

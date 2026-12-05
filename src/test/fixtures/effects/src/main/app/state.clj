@@ -1,0 +1,8 @@
+(ns app.state)
+(def cache (atom {}))
+(def ^:dynamic *tenant* nil)
+(defn remember! [k v] (swap! cache assoc k (* 2 v)))
+(defn recall [k] (get @cache k))
+(defn uses-recall [k] (inc (recall k)))
+(defn with-tenant [t f] (binding [*tenant* (str t)] (f)))
+(defn tenant-label [] (str "T:" *tenant*))

@@ -64,6 +64,16 @@
 ;;; Syntactic role classification (rewrite-clj zipper over the var's source form)
 ;;; ----------------------------------------------------------------------------
 
+(defn auto-resolver
+  "Returns the rewrite-clj `:auto-resolve` fn for a form in namespace `current-ns` whose file
+   has `aliases` (`{alias-symbol ns-symbol}`): `::k` resolves to `current-ns`, `::a/k` through
+   `aliases`. An unknown alias keeps rewrite-clj's placeholder namespace (dropped by fix F1)."
+  [current-ns aliases]
+  (fn [alias]
+    (if (= :current alias)
+      (or current-ns '?_current-ns_?)
+      (or (get aliases alias) (symbol (str "??_" alias "_??"))))))
+
 (defn- qualified-keyword-node?
   "Returns true when zipper location `zloc` is a qualified-keyword token."
   [zloc]
@@ -231,12 +241,51 @@
          (let [i (child-index kw-zloc)]
            (and (>= i 2) (even? i) (some? (z/right kw-zloc)))))))
 
+(defn- dispatch-value-position?
+  "Returns true when `kw-zloc` is the DISPATCH VALUE of a `defmethod` — the value the
+   multimethod's dispatch fn is tested against, like a `case` constant — or a keyword used AS
+   the dispatch fn of a `defmulti` (a lookup on the argument)."
+  [kw-zloc]
+  (when-let [parent (z/up kw-zloc)]
+    (and (= :list (z/tag parent))
+         (contains? #{"defmethod" "defmulti"} (some-> (list-head-sym parent) name))
+         (= 2 (child-index kw-zloc)))))
+
+(def default-state-mutators
+  "Names (as written, namespace ignored) of fns/macros whose FIRST argument is a piece of
+   mutable state they change: atoms, refs, agents, volatiles, vars. A project adds its own
+   wrappers with `.blast-radius.edn :state-mutators`."
+  #{"swap!" "reset!" "swap-vals!" "reset-vals!" "compare-and-set!" "vswap!" "vreset!"
+    "alter" "ref-set" "commute" "send" "send-off" "send-via" "alter-var-root" "set!"
+    "alter-meta!" "reset-meta!" "add-watch" "remove-watch" "set-validator!"})
+
+(def ^:private rebinding-heads
+  "Forms whose binding vector REBINDS vars for a dynamic extent."
+  #{"binding" "with-redefs" "with-bindings"})
+
+(defn- state-write-position?
+  "Returns true when symbol location `zloc` names state being MUTATED or REBOUND: the first
+   argument of a state mutator, or a binding target in `binding` / `with-redefs`."
+  [zloc mutators]
+  (when-let [parent (z/up zloc)]
+    (case (z/tag parent)
+      :list   (and (= 1 (child-index zloc))
+                   (contains? mutators (some-> (list-head-sym parent) name)))
+      :vector (and (even? (child-index zloc))
+                   (= 1 (child-index parent))
+                   (when-let [form (z/up parent)]
+                     (and (= :list (z/tag form))
+                          (contains? rebinding-heads (some-> (list-head-sym form) name)))))
+      false)))
+
 (defn- compare-position?
   "Returns true when keyword location `kw-zloc` is being compared/tested rather than
-   constructed: a direct argument of `=`/`not=`/`contains?`/…, or a `case` test constant."
+   constructed: a direct argument of `=`/`not=`/`contains?`/…, a `case` test constant, or a
+   `defmethod` dispatch value."
   [kw-zloc]
   (or (kw-arg-of-call? kw-zloc compare-fns)
-      (case-test-position? kw-zloc)))
+      (case-test-position? kw-zloc)
+      (dispatch-value-position? kw-zloc)))
 
 (defn- datalog-query?
   "Returns true when `zloc` is a Datalog query literal: a vector with a top-level `:find`
@@ -342,6 +391,11 @@
            (pattern-arg-position? z (:pattern-heads ctx)))
       (update acc :pattern-syms conj (z/sexpr z))
 
+      ;; a SYMBOL that is mutated / rebound names a piece of shared state this var writes
+      (and (symbol? (token-value z))
+           (state-write-position? z (:state-mutators ctx)))
+      (update acc :state-syms conj (z/sexpr z))
+
       :else
       (loop [c (z/down z), acc acc]
         (if c
@@ -359,14 +413,17 @@
         ctx       {:query-reads?     (get opts :query-reads? true)
                    :all-reads?       (boolean (and pattern-var? value-def?))
                    :pattern-heads    pattern-heads
-                   :component-macros (or (:component-macros opts) default-component-macros)}
+                   :component-macros (or (:component-macros opts) default-component-macros)
+                   :state-mutators   (into default-state-mutators (:state-mutators opts))}
         ;; a `def`'s vector value is data, not an argument vector
         inputs    (if value-def? #{} (arg-destructure-inputs root))
-        roles     (collect-roles root false ctx inputs {:outputs #{} :reads #{} :pattern-syms #{}})]
+        roles     (collect-roles root false ctx inputs
+                                 {:outputs #{} :reads #{} :pattern-syms #{} :state-syms #{}})]
     (cond-> {:inputs  inputs
              :outputs (:outputs roles)
              :reads   (:reads roles)}
-      (seq (:pattern-syms roles)) (assoc :pattern-syms (:pattern-syms roles)))))
+      (seq (:pattern-syms roles)) (assoc :pattern-syms (:pattern-syms roles))
+      (seq (:state-syms roles))   (assoc :state-syms (:state-syms roles)))))
 
 (defn classify-roles
   "Returns `{:inputs #{kw} :outputs #{kw} :reads #{kw}}` for the var whose source is
@@ -396,14 +453,24 @@
      * every keyword of a `def` when `(:pattern-var? opts)` (its var is used as a pattern).
 
    When a SYMBOL sits at a pattern-arg position the result also carries `:pattern-syms`
-   (the symbols as written) so the caller can resolve them to pattern-holding vars.
+   (the symbols as written) so the caller can resolve them to pattern-holding vars. Likewise
+   `:state-syms` are the symbols this var MUTATES or REBINDS — the first argument of a state
+   mutator (`swap!`, `reset!`, `alter-var-root`, …, plus `(:state-mutators opts)` names) or a
+   target of `binding` / `with-redefs` — for the caller to resolve to state-holding vars.
+
+   `(:auto-resolve opts)` is `(fn [alias] ns-symbol)` — called with `:current` for `::k` and
+   with the alias symbol for `::alias/k` (see `auto-resolver`). Without it an auto-resolved
+   keyword reads as a placeholder (`:?_current-ns_?/k`) that never matches the real attribute.
 
    Returns empty role sets when `var-form` is not parseable as a single Clojure form (e.g.
    a row-range slice that split a reader conditional) — recall-first; those keywords are
    still attributed at file level by `blast-radius.keyword-index`."
   ([var-form] (classify-roles var-form {}))
   ([var-form opts]
-   (let [root (try (z/of-string var-form) (catch Exception _ nil))]
+   (let [root (try (if-let [f (:auto-resolve opts)]
+                     (z/of-string var-form {:auto-resolve f})
+                     (z/of-string var-form))
+                   (catch Exception _ nil))]
      (if (nil? root)
        {:inputs #{} :outputs #{} :reads #{}}
        (classify-roles* root opts)))))

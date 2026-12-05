@@ -271,8 +271,9 @@
 (defn- form-at
   "Returns the s-expression of the top-level form starting at 1-based `row` in file
    `filename`, re-read with rewrite-clj (no evaluation). nil if no form starts there."
-  [filename row]
-  (loop [loc (z/of-file filename {:track-position? true})]
+  [filename row auto-resolve]
+  (loop [loc (z/of-file filename (cond-> {:track-position? true}
+                                   auto-resolve (assoc :auto-resolve auto-resolve)))]
     (cond
       (nil? loc) nil
       :else
@@ -312,7 +313,13 @@
           (let [path    (abs-path filename)
                 ctx     (assoc (ns-context normalized filename)
                                :sym sym :defined-by defined-by :macro-set macro-set)
-                form    (try (form-at path row) (catch Throwable _ nil))
+                ;; `::k` / `::alias/k` in a declaration resolve as the reader would
+                resolve (let [aliases (:ns-aliases ctx)]
+                          (fn [alias]
+                            (if (= :current alias)
+                              (or (some-> (namespace sym) symbol) '?_current-ns_?)
+                              (or (get aliases alias) (symbol (str "??_" alias "_??"))))))
+                form    (try (form-at path row resolve) (catch Throwable _ nil))
                 profile (when (and (seq? form) (seq form))
                           (try (if-let [profiler (get macro-kind-profilers (get macro-kinds defined-by))]
                                  (profiler form ctx)

@@ -399,41 +399,18 @@
               (map #(dissoc % :col)))
         (:call-usages normalized)))
 
-(defn run
-  "Runs the full Blast Radius pipeline against a git repository and writes the
-   §23 candidate set to `:out-file`. Returns the path (string) to the written EDN.
+(defn blast-inputs
+  "Builds everything `blast/blast-radius` needs for the range in `opts` (same `opts` as `run`):
+   analyzes the tree at ref-b, builds the call and attribute graphs, the effective I/O
+   profiles, the changed vars and their old-side supply. Returns
 
-   Idempotent: re-running with the same inputs reproduces the same file. The emitted
-   `blast-radius.edn` is the COMPLETE named set (§7 — name everything); it is never budget-
-   truncated or class-suppressed. The ONLY removal is the user's declared `:trust-list`,
-   disclosed on the §23 recall frontier printed to stdout.
+     `{:refs [ref-a ref-b] :out-file path :opts merged-opts :rad rad-plugin-result-or-nil
+       :args {…}}`
 
-   `opts` (merged over the dataico defaults) is a map of:
-
-     * `:repo-root`       - (required) the git working-tree root to analyze.
-     * `:ref-a` / `:ref-b`- the OLD/NEW git refs to compare.
-     * `:commit`          - a single commit; expands to `<commit>^..<commit>`.
-     * `:ns-prefixes`     - namespace-prefix strings scoping the call graph (e.g. `[\"dataico.\"]`).
-     * `:sinks-file`      - path to the curated sink registry (`resources/sinks.edn`).
-     * `:base-clj-path`   - path to the dataico CUD model file (synthetic edges, §22.1).
-     * `:out-file`        - where to write `blast-radius.edn`.
-     * `:trust-list`      - optional `{:keywords #{kw} :vars #{sym} :namespaces #{\"prefix\"}}`
-                            the user explicitly asserts unbreakable/out-of-scope (§7 lever 2).
-                            Defaults to `{}` ⇒ the complete named set; every exclusion is
-                            disclosed on the recall frontier.
-     * `:cached-analysis` - optional path to a cached clj-kondo analysis EDN (§12 fast path).
-     * `:fixes` / `:rules`- optional subsets of `blast/default-fixes` / `blast/default-rules`
-                            (ablation); both default to ALL.
-     * `:extra-rules`     - optional subset of `blast/optional-rules` to turn ON in addition
-                            (`:reader-callers`, `:wire-writes`).
-     * `:component-macros`- names of the project's own `defsc`-like macros (their `:query` /
-                            `:ident` are reads, fix `:f6`).
-     * `:sink-ns-aliases` - `{wrapper-ns underlying-ns}`: project namespaces that re-export an
-                            I/O library under the same fn names (merged over the built-ins).
-     * `:declaration-macros` - `{fq-macro-sym :resolver|:mutation|:attribute}`: project
-                            wrapper macros that keep a stock declaration shape.
-     * `:ownership-keywords` - the tenant-identity keyword(s) (§27.3 `:ownership` class;
-                            default `#{:company/id}`)."
+   where `:args` is the argument map for `blast/blast-radius` and `:opts` the options in force
+   (defaults < `.blast-radius.edn` < `opts`). Split out of `run` so a caller
+   can generate SEVERAL radii over one build — e.g. `blast-radius.evaluate` re-seeds the same
+   graphs with one changed file at a time."
   [opts]
   (let [repo-root       (or (:repo-root opts) (System/getProperty "user.dir"))
         ;; merge order: general defaults < project `.blast-radius.edn` < explicit opts.
@@ -576,25 +553,69 @@
         effective       (stamp-roles effective io-profiles call-graph)
         ;; (9.8) OLD-ref supply of the changed vars (§10 supply-side symmetry; changed files only).
         old-side        (when (contains? rules :old-side-supply)
-                          (old-side-profiles (assoc opts :ref-a ref-a) sinks changed))
+                          (old-side-profiles (assoc opts :ref-a ref-a) sinks changed))]
+    {:refs     [ref-a ref-b]
+     :out-file out-file
+     :opts     opts
+     :rad      rad
+     :args     {:changed         changed
+                :call-graph      call-graph
+                :attribute-graph attribute-graph
+                :inferred-io     effective
+                :io-profiles     effective
+                :dictionary      dictionary
+                :trust-list      trust-list
+                :fixes           (:fixes opts)
+                :rules           rules
+                :old-profiles    (:profiles old-side)
+                :frontier        (cond-> {:dynamic-keyword-sites (dynamic-keyword-sites normalized)
+                                          :sink-namespaces       (into #{} (keep namespace) (keys sinks))}
+                                   (:skipped old-side) (assoc :old-side-skipped (:skipped old-side))
+                                   (not (contains? rules :wire-writes))
+                                   (assoc :wire-sinks-off (count wire-sinks)))
+                :declarative-seeds declarative-seeds
+                :gate-vars       gate-vars}}))
+
+(defn run
+  "Runs the full Blast Radius pipeline against a git repository and writes the
+   §23 candidate set to `:out-file`. Returns the path (string) to the written EDN.
+
+   Idempotent: re-running with the same inputs reproduces the same file. The emitted
+   `blast-radius.edn` is the COMPLETE named set (§7 — name everything); it is never budget-
+   truncated or class-suppressed. The ONLY removal is the user's declared `:trust-list`,
+   disclosed on the §23 recall frontier printed to stdout.
+
+   `opts` (merged over the dataico defaults) is a map of:
+
+     * `:repo-root`       - (required) the git working-tree root to analyze.
+     * `:ref-a` / `:ref-b`- the OLD/NEW git refs to compare.
+     * `:commit`          - a single commit; expands to `<commit>^..<commit>`.
+     * `:ns-prefixes`     - namespace-prefix strings scoping the call graph (e.g. `[\"dataico.\"]`).
+     * `:sinks-file`      - path to the curated sink registry (`resources/sinks.edn`).
+     * `:base-clj-path`   - path to the dataico CUD model file (synthetic edges, §22.1).
+     * `:out-file`        - where to write `blast-radius.edn`.
+     * `:trust-list`      - optional `{:keywords #{kw} :vars #{sym} :namespaces #{\"prefix\"}}`
+                            the user explicitly asserts unbreakable/out-of-scope (§7 lever 2).
+                            Defaults to `{}` ⇒ the complete named set; every exclusion is
+                            disclosed on the recall frontier.
+     * `:cached-analysis` - optional path to a cached clj-kondo analysis EDN (§12 fast path).
+     * `:fixes` / `:rules`- optional subsets of `blast/default-fixes` / `blast/default-rules`
+                            (ablation); both default to ALL.
+     * `:extra-rules`     - optional subset of `blast/optional-rules` to turn ON in addition
+                            (`:reader-callers`, `:wire-writes`).
+     * `:component-macros`- names of the project's own `defsc`-like macros (their `:query` /
+                            `:ident` are reads, fix `:f6`).
+     * `:sink-ns-aliases` - `{wrapper-ns underlying-ns}`: project namespaces that re-export an
+                            I/O library under the same fn names (merged over the built-ins).
+     * `:declaration-macros` - `{fq-macro-sym :resolver|:mutation|:attribute}`: project
+                            wrapper macros that keep a stock declaration shape.
+     * `:ownership-keywords` - the tenant-identity keyword(s) (§27.3 `:ownership` class;
+                            default `#{:company/id}`)."
+  [opts]
+  (let [{:keys [refs out-file rad args]} (blast-inputs opts)
+        [ref-a ref-b]   refs
         ;; (10) blast radius generation (§23/§24/§25/§27).
-        result          (blast/blast-radius {:changed         changed
-                                             :call-graph      call-graph
-                                             :attribute-graph attribute-graph
-                                             :inferred-io     effective
-                                             :io-profiles     effective
-                                             :dictionary      dictionary
-                                             :trust-list      trust-list
-                                             :fixes           (:fixes opts)
-                                             :rules           rules
-                                             :old-profiles    (:profiles old-side)
-                                             :frontier        (cond-> {:dynamic-keyword-sites (dynamic-keyword-sites normalized)
-                                                                       :sink-namespaces       (into #{} (keep namespace) (keys sinks))}
-                                                                (:skipped old-side) (assoc :old-side-skipped (:skipped old-side))
-                                                                (not (contains? rules :wire-writes))
-                                                                (assoc :wire-sinks-off (count wire-sinks)))
-                                             :declarative-seeds declarative-seeds
-                                             :gate-vars       gate-vars})
+        result          (blast/blast-radius args)
         ;; Record the actual refs in the run metadata (audit/idempotence). RAD collisions are a
         ;; TOP-LEVEL section (§28.5) — they sort above ordinary candidates.
         result          (cond-> (assoc-in result [:run :refs-compared] [ref-a ref-b])
@@ -663,6 +684,7 @@
      blast-radius <commit>            # a single commit (expands to <commit>^..<commit>)
      blast-radius <range> [--flags]
      blast-radius review [<blast-radius.edn>] [--verdicts f.edn] [--batch n]
+     blast-radius evaluate [<rev>] [--commits n] [--max-files n] [--out-file f.edn]
 
    Repo defaults to the CURRENT DIRECTORY; project config is read from `.blast-radius.edn`.
    Flags (`--key value`): `--repo-root`, `--out-file`, `--paths a,b`, `--ns-prefixes a,b`,
@@ -670,8 +692,10 @@
    and the trust-list (§7 lever 2):
    `--trust-keywords :a/b,:c/d`, `--trust-vars ns/x,ns/y`, `--trust-namespaces a.b,c.d`."
   [& args]
-  (if (= "review" (first args))
-    (review-command (rest args))
+  (case (first args)
+    "review"   (review-command (rest args))
+    ;; resolved at runtime: `blast-radius.evaluate` is built on this namespace
+    "evaluate" ((requiring-resolve 'blast-radius.evaluate/command) (rest args))
     (let [positional (remove #(str/starts-with? (str %) "--") (take-while #(not (str/starts-with? (str %) "--")) args))
           flag-args  (drop (count positional) args)
           pairs      (flag-pairs flag-args)

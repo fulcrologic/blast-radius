@@ -12,6 +12,7 @@
    Requires `git` and the native `clj-kondo` binary on PATH (as the tool itself does)."
   (:require
    [blast-radius.cli :as cli]
+   [blast-radius.evaluate :as evaluate]
    [blast-radius.review :as review]
    [clojure.edn :as edn]
    [clojure.java.io :as io]
@@ -59,17 +60,23 @@
 
 (use-fixtures :once with-fixture-repo)
 
-(defn- radius
+(defn- commit!
   "Commits `edits` (`[[repo-relative-file old-text new-text] …]`) on a fresh branch `label` off
-   `base`, runs the pipeline for `base..label`, and returns the parsed `blast-radius.edn`."
-  [label edits & [opts]]
+   `base`."
+  [label edits]
   (sh! *repo* "git" "checkout" "-q" "-B" label "base")
   (doseq [[file old new] edits]
     (let [f   (io/file *repo* file)
           src (slurp f)]
       (assert (str/includes? src old) (str "fixture edit does not apply: " old))
       (spit f (str/replace src old new))))
-  (sh! *repo* "git" "commit" "-q" "-am" label)
+  (sh! *repo* "git" "commit" "-q" "-am" label))
+
+(defn- radius
+  "Commits `edits` (`[[repo-relative-file old-text new-text] …]`) on a fresh branch `label` off
+   `base`, runs the pipeline for `base..label`, and returns the parsed `blast-radius.edn`."
+  [label edits & [opts]]
+  (commit! label edits)
   (let [out (str (io/file *repo* ".blast-radius" (str label ".edn")))]
     (io/make-parents out)
     (with-out-str
@@ -237,3 +244,29 @@
                            {:declaration-macros '{shop.pathom/defquery :resolver}})]
         (is (= #{:invoice/age} ((named result) 'shop.ui/AgeChip)))
         (is (= #{'shop.queries/invoice-age} (get-in result [:keywords :invoice/age :producers])))))))
+
+(deftest co-change-recall-from-history
+  (commit! "co-change"
+           [[invoice
+             ":invoice/total (calc-total (:invoice/items inv))"
+             ":invoice/total (inc (calc-total (:invoice/items inv)))"]
+            ["src/main/shop/report.clj" "(str (:invoice/total inv))" "(str \"$\" (:invoice/total inv))"]
+            ["src/main/shop/unrelated.clj" "(str \"hi \" n)" "(str \"hello \" n)"]])
+  (let [result (evaluate/evaluate {:repo-root *repo* :rev "co-change" :commits 5})
+        trials (into {} (map (juxt :seed-file identity)) (-> result :commits first :trials))]
+    (testing "each changed file is seeded ALONE and asked for the other files of its commit"
+      (is (= 3 (count trials)))
+      (is (= #{"src/main/shop/report.clj"} (:hit (trials invoice))) "the writer names its reader")
+      (is (= #{"src/main/shop/unrelated.clj"} (:missed (trials invoice))))
+      (is (empty? (:hit (trials "src/main/shop/report.clj"))) "a reader does not name its writer"))
+    (testing "directed recall counts both directions; pair recall credits a pair named from either side"
+      (is (= {:pairs 6 :hit 1 :recall 0.167} (get-in result [:summary :directed])))
+      (is (= {:pairs 3 :hit 1 :recall 0.333} (get-in result [:summary :pairs])))
+      (is (= 1 (get-in result [:summary :commits]))))
+    (testing "the cost side: how much each single-file radius names"
+      (is (pos? (get-in result [:summary :named-files :max])))
+      (is (<= 0 (get-in result [:summary :radius-fraction :mean]) 1)))
+    (testing "a sweeping commit is skipped, with the reason"
+      (let [skipped (evaluate/evaluate {:repo-root *repo* :rev "co-change" :commits 1 :max-files 2})]
+        (is (re-find #"3 files changed" (-> skipped :commits first :skipped)))
+        (is (zero? (get-in skipped [:summary :commits])))))))

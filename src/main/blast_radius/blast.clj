@@ -100,6 +100,24 @@
             supplied as `:old-profiles`; its produced keywords join the seed supply."
   #{:write-path-supply :stale-producers :old-side-supply})
 
+(def optional-rules
+  "Role rules that are implemented but OFF by default, because their effect on named-set size
+   has not been calibrated on a large codebase. Turn one on with `:extra-rules` (added to the
+   defaults) or by listing it in `:rules`.
+
+     :reader-callers — formal-model rule (RA) applied to DATA-reached readers too. By default
+            the callers of a reader named through a keyword are not expanded (the bounded
+            closure the recall frontier discloses): if `R` reads a perturbed `K` and hands the
+            value to its caller `C`, which persists it, the cascade stops at `R`. With this
+            rule `C` (and its callers) are stale, and — under `:stale-producers` — re-derive.
+            F5 still stops the walk at `def` registries. The trust-list stays NON-RETRACTING:
+            a caller named this way is kept even when the keyword that reached `R` is trusted.
+     :wire-writes — CLIENT -> SERVER params are supply. Sinks tagged `:wire? true` (Fulcro
+            `transact!`) count as write sinks, so a client var that sends `{:invoice/note …}`
+            in a mutation is a writer of those keywords and the server code reading them is
+            named. Applied where the sink registry is loaded (`blast-radius.cli`), not here."
+  #{:reader-callers :wire-writes})
+
 (defn structural-nondomain?
   "F1: true when keyword `k` belongs to a family that never mediates domain data coupling
    (§7 lever 1) — Datomic structural keys (`:db/*`, `:db.*`), Fulcro client-local UI state
@@ -290,7 +308,8 @@
    `producer?` (the derived-data cascade, §22.1). Pure readers re-derive nothing, so the cascade
    depth is bounded by derivation layers, not fan-out. Callers of DATA-reached readers are NOT
    expanded (formal-model rule RA is applied to seeds and their callers only) — a bounded
-   closure that is disclosed on the recall frontier.
+   closure that is disclosed on the recall frontier — unless the optional rule
+   `:reader-callers` is on; what that adds is returned as `:reader-callers`.
 
    `opts`:
      * `:dictionary` (T1, for F3 class lookup), `:fixes` (subset of `default-fixes`),
@@ -312,6 +331,7 @@
          role-rule?  (contains? rules :write-path-supply)
          stale-rule? (contains? rules :stale-producers)
          old-rule?   (contains? rules :old-side-supply)
+         rcall-rule? (contains? rules :reader-callers)
          ;; F4: declarative seeds couple via the DATA edge only — exclude them from edge-(A)
          ;; call-staleness (their var is referenced as data, e.g. registry membership, §29).
          call-seeds  (if (contains? fixes :f4) (set/difference seed-set (set declarative-seeds)) seed-set)
@@ -350,29 +370,36 @@
                    (into (map (fn [s] [:supply s 0])) seed-set)
                    (into (map (fn [s] [:call s 0])) call-seeds))
             st {:hop (zipmap seed-set (repeat 0)) :call-done #{} :supply-done #{}
-                :call-reached #{} :readers #{} :via {} :stale-via {}
+                :call-reached #{} :reader-callers #{} :rcall-done #{}
+                :readers #{} :via {} :stale-via {}
                 :perturbed #{} :kw-producers {} :kw-hop {}}]
        (if-let [[kind v h] (peek q)]
          (case kind
-           ;; Edge (A): callers of a changed / stale var are stale.
-           :call
-           (if (contains? (:call-done st) v)
-             (recur (pop q) st)
-             (let [expand? (or (contains? call-seeds v) (not (contains? gates v)))
-                   callers (when expand? (remove #{v} (get call-in v)))
-                   h'      (inc h)
-                   st'     (reduce (fn [st c]
-                                     (-> st
-                                         (update :call-reached conj c)
-                                         (update-in [:stale-via c] (fnil conj #{}) v)
-                                         (min-hop c h')))
-                                   (update st :call-done conj v)
-                                   callers)
-                   q'      (into (pop q)
-                                 (mapcat (fn [c] (cond-> [[:call c h']]
-                                                   stale-rule? (conj [:supply c h']))))
-                                 callers)]
-               (recur q' st')))
+           ;; Edge (A): callers of a changed / stale var are stale. `:rcall` is the same edge
+           ;; started from a DATA-reached reader (rule `:reader-callers`); what it reaches is
+           ;; kept apart from the pure call closure of the seeds (`:call-reached`).
+           (:call :rcall)
+           (let [pure? (= kind :call)]
+             (if (or (contains? (:call-done st) v)
+                     (and (not pure?) (contains? (:rcall-done st) v)))
+               (recur (pop q) st)
+               (let [expand? (or (contains? call-seeds v) (not (contains? gates v)))
+                     callers (when expand?
+                               (cond->> (remove #{v} (get call-in v))
+                                 (not pure?) (remove seed-set)))
+                     h'      (inc h)
+                     st'     (reduce (fn [st c]
+                                       (-> st
+                                           (update (if pure? :call-reached :reader-callers) conj c)
+                                           (update-in [:stale-via c] (fnil conj #{}) v)
+                                           (min-hop c h')))
+                                     (update st (if pure? :call-done :rcall-done) conj v)
+                                     callers)
+                     q'      (into (pop q)
+                                   (mapcat (fn [c] (cond-> [[kind c h']]
+                                                     stale-rule? (conj [:supply c h']))))
+                                   callers)]
+                 (recur q' st'))))
            ;; Edge (B): a seed's supply perturbation / a reached producer's re-derivation
            ;; reaches every reader of the keyword.
            :supply
@@ -387,7 +414,12 @@
                    [q' st'] (reduce
                              (fn [[q st] k]
                                (let [rs (consumers-of attribute-graph k)]
-                                 [(into q (map (fn [r] [:supply r h'])) rs)
+                                 [(into q
+                                        (mapcat (fn [r]
+                                                  (cond-> [[:supply r h']]
+                                                    (and rcall-rule? (not (contains? seed-set r)))
+                                                    (conj [:rcall r h']))))
+                                        rs)
                                   (reduce (fn [st r]
                                             (-> st
                                                 (update :readers conj r)
@@ -398,7 +430,8 @@
                              [(pop q) st]
                              new-ks)]
                (recur q' st'))))
-         (let [{:keys [call-reached readers via stale-via perturbed kw-producers kw-hop hop]} st
+         (let [{:keys [call-reached reader-callers readers via stale-via perturbed kw-producers
+                       kw-hop hop]} st
                ;; a seed whose ONLY witness is its own supply keyword(s) is not a downstream
                ;; candidate of itself.
                self-only? (fn [s] (and (not (contains? call-reached s))
@@ -414,8 +447,9 @@
                                     (consumers-of attribute-graph n)
                                     (concat (get call-succ n) (get kw-succ n))))]
            ;; reached = (call-reach ∪ data-readers) minus seeds NOT independently re-reached.
-           {:reached      (reduce disj (into call-reached readers) drop-seeds)
+           {:reached      (reduce disj (-> call-reached (into readers) (into reader-callers)) drop-seeds)
             :call-reached (reduce disj call-reached drop-seeds)
+            :reader-callers (reduce disj reader-callers (into call-reached readers))
             :via          via
             :perturbed    perturbed
             :hop          hop
@@ -516,7 +550,7 @@
    There is NO budget or class-suppression line — the named set is complete and the only
    removal is the user's explicit trust-list, disclosed here (§7)."
   [{:keys [trust-list-excluded trust-list-fired dynamic-keywords sink-namespaces old-side-skipped
-           pure-reader-seeds]}]
+           pure-reader-seeds reader-callers wire-sinks-off]}]
   (cond-> [(if dynamic-keywords
              (let [{:keys [total in-radius]} dynamic-keywords]
                (str "dynamic keywords: " total " runtime `(keyword …)` construction site(s) in the "
@@ -529,11 +563,16 @@
            "opaque pattern + no in-repo consumer: source under-recovered (§21.5)"
            "nested tx-data: attrs written inside a map nested under a collection key may be missed in a non-declarative writer's supply (§21.5)"
            "stringly-typed / external payloads: queue/EDN/config-driven coupling not named (§6)"
-           "bounded closure: callers of DATA-reached readers are not expanded — a reader that hands a perturbed value to a caller which persists it severs the cascade there (formal-model RA is applied to changed vars and their callers only)"
+           (if reader-callers
+             (str "rule :reader-callers ON: " reader-callers " caller(s) of data-reached readers named as stale (formal-model RA); the trust-list does not retract them")
+             "bounded closure: callers of DATA-reached readers are not expanded — a reader that hands a perturbed value to a caller which persists it severs the cascade there (formal-model RA is applied to changed vars and their callers only; opt in with rule :reader-callers)")
            (if (seq sink-namespaces)
              (str "coverage assumes the sink registry is complete for this project's I/O stack; registered: "
                   (listed 12 (sort (map str sink-namespaces))))
              (str "coverage assumes sinks.edn complete for: " (str/join " / " sink-families)))]
+    (pos? (or wire-sinks-off 0))
+    (conj (str "client->server params: " wire-sinks-off " wire sink(s) are registered but rule :wire-writes is off — "
+               "keywords a client sends in a mutation/transaction are not supply for the server code reading them"))
     (seq pure-reader-seeds)
     (conj (str "pure-reader prune: " (count pure-reader-seeds) " changed var(s) construct keywords but "
                "are not write-coupled (no write path / declared output / producing caller), so they "
@@ -682,7 +721,8 @@
         fixes     (or fixes default-fixes)
         rules     (or rules default-rules)
         seeds     (mapv :sym changed)
-        {:keys [reached call-reached via hop stale-via kw-producers kw-hop origins seed-supply]}
+        {:keys [reached call-reached via hop stale-via kw-producers kw-hop origins seed-supply]
+         rcallers :reader-callers}
         (fixpoint-reach call-graph attribute-graph profiles seeds
                         {:dictionary dictionary :fixes fixes :rules rules
                          :declarative-seeds (or declarative-seeds #{}) :gate-vars (or gate-vars #{})
@@ -710,7 +750,7 @@
                     (let [{:keys [rank rank-why]}
                           (rank-candidate {:via-keywords via-keywords :delta-role (role-of via-keywords)}
                                           dictionary)
-                          callees (when (contains? call-reached target) (get stale-via target))]
+                          callees (get stale-via target)]
                       (cond-> {:target-sym   target
                                :file         (file-of profiles target)
                                :via-keywords via-keywords
@@ -761,6 +801,8 @@
            :trust-list-excluded excluded
            :recall-frontier     (recall-frontier
                                  (cond-> (assoc (dissoc frontier :dynamic-keyword-sites)
+                                                :reader-callers (when (contains? rules :reader-callers)
+                                                                  (count rcallers))
                                                 :trust-list-excluded excluded
                                                 :trust-list-fired    fired
                                                 :pure-reader-seeds

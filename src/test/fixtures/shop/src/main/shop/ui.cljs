@@ -10,3 +10,9 @@
   {:query [:invoice/id :invoice/badge]
    :ident :invoice/id}
   nil)
+
+(defn send-discount!
+  "Sends mutation params to the server."
+  [this id amount]
+  (comp/transact! this [(list 'shop.server/apply-discount
+                              {:discount/invoice id :discount/amount amount})]))

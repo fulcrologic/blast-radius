@@ -11,3 +11,8 @@
   "Reads what the audit WRITES."
   [row]
   (str (:audit/note row) (:audit/lines row)))
+
+(defn export-size
+  "Reads what the export WRITES."
+  [e]
+  (count (:export/status e)))

@@ -157,3 +157,27 @@
       (is (= 1 (get-in trusted [:run :named-count])))
       (is (= 1 (get-in trusted [:run :trust-list-excluded])))
       (is (some #(re-find #"trust-list excluded 1" %) (get-in trusted [:run :recall-frontier]))))))
+
+(deftest reader-callers-is-opt-in
+  (let [cg       (call-graph ['app/persist! 'app/read-total] ['app/main 'app/persist!])
+        ag       (readers {:inv/total ['app/read-total] :doc/copy ['app/copy-reader]})
+        profiles {'app/save!    {:outputs #{:inv/total} :writer? true :write-path? true}
+                  'app/persist! {:writes #{:doc/copy} :writer? true :write-path? true}}
+        on       (conj blast/default-rules :reader-callers)]
+    (testing "default: the cascade stops at the data-reached reader"
+      (let [r (reach cg ag profiles ['app/save!])]
+        (is (= #{'app/read-total} (:reached r)))
+        (is (empty? (:reader-callers r)))))
+    (testing "on: the reader's callers are stale and a producing caller re-derives"
+      (let [r (reach cg ag profiles ['app/save!] {:rules on})]
+        (is (= #{'app/read-total 'app/persist! 'app/main 'app/copy-reader} (:reached r)))
+        (is (= #{'app/persist! 'app/main} (:reader-callers r)))
+        (is (empty? (:call-reached r)) "kept apart from the seeds' own call closure")
+        (is (= #{'app/read-total} (get-in r [:stale-via 'app/persist!])))
+        (is (= {'app/read-total 1 'app/persist! 2 'app/main 3 'app/copy-reader 3}
+               (select-keys (:hop r) ['app/read-total 'app/persist! 'app/main 'app/copy-reader])))
+        (is (= #{'app/save!} (get-in r [:origins 'app/copy-reader])))))
+    (testing "F5: the walk does not continue through a `def` registry"
+      (let [r (reach cg ag profiles ['app/save!] {:rules on :gate-vars #{'app/persist!}})]
+        (is (contains? (:reached r) 'app/persist!))
+        (is (not (contains? (:reached r) 'app/main)))))))

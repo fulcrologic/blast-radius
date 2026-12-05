@@ -99,6 +99,12 @@
        heads
        call-usages))))
 
+(defn- effective-rules
+  "Returns the role rules in force for run `opts`: `:rules` (default `blast/default-rules`)
+   plus any `:extra-rules` (from `blast/optional-rules`)."
+  [{:keys [rules extra-rules]}]
+  (into (set (or rules blast/default-rules)) extra-rules))
+
 (defn- io-options
   "Returns the `fast-symbol-io` opts implied by run `opts`: fix `:f6` (query-position keywords
    are reads) and the project's `:component-macros`."
@@ -413,7 +419,11 @@
                             disclosed on the recall frontier.
      * `:cached-analysis` - optional path to a cached clj-kondo analysis EDN (§12 fast path).
      * `:fixes` / `:rules`- optional subsets of `blast/default-fixes` / `blast/default-rules`
-                            (ablation); both default to ALL."
+                            (ablation); both default to ALL.
+     * `:extra-rules`     - optional subset of `blast/optional-rules` to turn ON in addition
+                            (`:reader-callers`, `:wire-writes`).
+     * `:component-macros`- names of the project's own `defsc`-like macros (their `:query` /
+                            `:ident` are reads, fix `:f6`)."
   [opts]
   (let [repo-root       (or (:repo-root opts) (System/getProperty "user.dir"))
         ;; merge order: general defaults < project `.blast-radius.edn` < explicit opts.
@@ -437,7 +447,11 @@
         ;; (3) keyword index (row-range attribution, §20).
         kw-index        (ki/keyword-index (or (:analysis normalized) normalized))
         ;; (4) direct I/O profiles (T3) + declarative profiles (T5 plugins).
-        sinks           (bio/read-sinks (sinks-source repo-root sinks-file))
+        rules           (effective-rules opts)
+        all-sinks       (bio/read-sinks (sinks-source repo-root sinks-file))
+        ;; rule `:wire-writes` (optional): client->server sinks count as write sinks only when on.
+        wire-sinks      (into #{} (keep (fn [[sym sink]] (when (:wire? sink) sym))) all-sinks)
+        sinks           (if (contains? rules :wire-writes) all-sinks (reduce dissoc all-sinks wire-sinks))
         io-profiles     (fast-symbol-io normalized sinks src-root (io-options opts))
         declared        (plugins/analyze-forms normalized {:src-root src-root})
         ;; (5) keyword dictionary (T1) — RAD universe widened with declared kws.
@@ -547,7 +561,7 @@
         ;; neither a declaration's `:io` nor the RAD registry merge can mask the T3 sink match.
         effective       (stamp-roles effective io-profiles call-graph)
         ;; (9.8) OLD-ref supply of the changed vars (§10 supply-side symmetry; changed files only).
-        old-side        (when (contains? (or (:rules opts) blast/default-rules) :old-side-supply)
+        old-side        (when (contains? rules :old-side-supply)
                           (old-side-profiles (assoc opts :ref-a ref-a) sinks changed))
         ;; (10) blast radius generation (§23/§24/§25/§27).
         result          (blast/blast-radius {:changed         changed
@@ -558,11 +572,13 @@
                                              :dictionary      dictionary
                                              :trust-list      trust-list
                                              :fixes           (:fixes opts)
-                                             :rules           (:rules opts)
+                                             :rules           rules
                                              :old-profiles    (:profiles old-side)
                                              :frontier        (cond-> {:dynamic-keyword-sites (dynamic-keyword-sites normalized)
                                                                        :sink-namespaces       (into #{} (keep namespace) (keys sinks))}
-                                                                (:skipped old-side) (assoc :old-side-skipped (:skipped old-side)))
+                                                                (:skipped old-side) (assoc :old-side-skipped (:skipped old-side))
+                                                                (not (contains? rules :wire-writes))
+                                                                (assoc :wire-sinks-off (count wire-sinks)))
                                              :declarative-seeds declarative-seeds
                                              :gate-vars       gate-vars})
         ;; Record the actual refs in the run metadata (audit/idempotence). RAD collisions are a

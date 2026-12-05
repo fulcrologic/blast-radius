@@ -166,3 +166,32 @@
         (is (not (contains? n 'shop.stock/notes-report)))))
     (testing "ablated, the pattern var supplies every keyword it lists"
       (is (contains? (named (radius "pattern-var-no-f6" pattern no-f6)) 'shop.stock/notes-report)))))
+
+(deftest reader-callers-rule-continues-past-a-reader
+  (let [edit [[invoice ":invoice/status :open}" ":invoice/status :draft}"]]]
+    (testing "by default the caller of a data-reached reader is not expanded, and that is disclosed"
+      (let [result (radius "reader-callers-off" edit)
+            n      (named result)]
+        (is (= #{:invoice/status} (n 'shop.export/status-of)))
+        (is (not (contains? n 'shop.export/export-status!)))
+        (is (some #(str/starts-with? % "bounded closure:") (get-in result [:run :recall-frontier])))))
+    (testing "with :reader-callers the caller is stale, and what it persists cascades (formal-model RA)"
+      (let [result  (radius "reader-callers-on" edit {:extra-rules #{:reader-callers}})
+            n       (named result)
+            affects (into {} (for [c (:candidates result), a (:affects c)] [(:target-sym a) a]))]
+        (is (= #{} (n 'shop.export/export-status!)))
+        (is (= #{'shop.export/status-of} (:stale-via (affects 'shop.export/export-status!))))
+        (is (= #{:export/status} (n 'shop.stock/export-size)))
+        (is (= [1 2 3] (mapv (comp :hop affects)
+                             ['shop.export/status-of 'shop.export/export-status! 'shop.stock/export-size])))
+        (is (some #(str/starts-with? % "rule :reader-callers ON: 1 caller(s)") (get-in result [:run :recall-frontier])))))))
+
+(deftest wire-writes-rule-makes-client-params-supply
+  (let [edit [["src/main/shop/ui.cljs" ":discount/amount amount}" ":discount/amount (inc amount)}"]]]
+    (testing "by default a client `transact!` is not a write sink; the gap is on the frontier"
+      (let [result (radius "wire-off" edit)]
+        (is (empty? (named result)))
+        (is (some #(str/starts-with? % "client->server params: 2 wire sink(s)") (get-in result [:run :recall-frontier])))))
+    (testing "with :wire-writes the server code reading the params is named"
+      (let [n (named (radius "wire-on" edit {:extra-rules #{:wire-writes}}))]
+        (is (= #{:discount/amount} (n 'shop.server/apply-discount)))))))

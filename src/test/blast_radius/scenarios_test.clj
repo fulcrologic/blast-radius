@@ -226,14 +226,19 @@
           (is (= 1 (get-in plan [:counts :affected]))))))))
 
 (deftest project-io-facade-is-a-sink-through-ns-aliases
-  (let [edit [["src/main/shop/notes.clj" "(str s))" "(str s \"!\"))"]]]
-    (testing "an unregistered facade hides the write: the stale caller is not a known writer"
-      (let [n (named (radius "facade-unregistered" edit))]
+  (let [edit    [["src/main/shop/notes.clj" "(str s))" "(str s \"!\"))"]]
+        no-pass {:rules #{:write-path-supply :stale-producers :old-side-supply :state-supply}}]
+    (testing "without pass-down an unregistered facade hides the write: the stale caller is not a known writer"
+      (let [n (named (radius "facade-unregistered" edit no-pass))]
         (is (= #{} (n 'shop.notes/add-note!)))
         (is (not (contains? n 'shop.stock/note-size)))))
     (testing ":sink-ns-aliases maps the facade namespace onto the library it re-exports"
-      (let [n (named (radius "facade-aliased" edit {:sink-ns-aliases '{shop.db datomic.api}}))]
-        (is (= #{:note/text} (n 'shop.stock/note-size)))))))
+      (let [n (named (radius "facade-aliased" edit (assoc no-pass :sink-ns-aliases '{shop.db datomic.api})))]
+        (is (= #{:note/text} (n 'shop.stock/note-size)))))
+    (testing "rule :pass-down-supply needs no configuration: the stale caller hands what it builds to a writer"
+      (let [result (radius "facade-pass-down" edit)]
+        (is (= #{:note/text} ((named result) 'shop.stock/note-size)))
+        (is (= '#{shop.notes/add-note!} (get-in result [:keywords :note/text :producers])))))))
 
 (deftest project-declaration-macro-is-read-by-kind
   (let [edit [["src/main/shop/queries.clj" "{:invoice/age 3})" "{:invoice/age 4})"]]]

@@ -22,11 +22,13 @@
    [blast-radius.plugins :as plugins]
    [blast-radius.plugins.rad-resolvers :as rr]
    [blast-radius.review :as review]
+   [blast-radius.slice :as slice]
    [clojure.edn :as edn]
    [clojure.java.io :as jio]
    [clojure.java.shell :as shell]
    [clojure.pprint :as pprint]
-   [clojure.string :as str]))
+   [clojure.string :as str]
+   [rewrite-clj.zip :as z]))
 
 (defn- absolute-path
   "Returns the absolute path string for a clj-kondo (relative) `filename`, resolved
@@ -107,12 +109,20 @@
   [{:keys [rules extra-rules]}]
   (into (set (or rules blast/default-rules)) extra-rules))
 
+(def default-definition-forms
+  "Top-level forms `(head :some/key …)` that DEFINE something about the keyword they are
+   given — the keyword is what the form produces, not something it reads. A changed spec
+   names the users of its key; a changed writer of that key does not name the spec. Extend
+   with `:definition-forms` in `.blast-radius.edn`."
+  '#{clojure.spec.alpha/def cljs.spec.alpha/def})
+
 (defn- io-options
   "Returns the `fast-symbol-io` opts implied by run `opts`: fix `:f6` (query-position keywords
-   are reads) and the project's `:component-macros`."
-  [{:keys [fixes component-macros state-mutators] :as opts}]
+   are reads), the project's `:component-macros`, `:state-mutators` and `:definition-forms`."
+  [{:keys [fixes component-macros state-mutators definition-forms] :as opts}]
   (cond-> {:query-reads?  (contains? (or fixes blast/default-fixes) :f6)
-           :state-supply? (contains? (effective-rules opts) :state-supply)}
+           :state-supply? (contains? (effective-rules opts) :state-supply)
+           :definition-forms (into default-definition-forms definition-forms)}
     (seq component-macros) (assoc :component-macros (into #{} (map name) component-macros))
     (seq state-mutators)   (assoc :state-mutators (into #{} (map name) state-mutators))))
 
@@ -213,19 +223,30 @@
                                                          :state-mutators   (:state-mutators opts)
                                                          :pattern-heads    (get-in patterns [sym :heads])}
                                                         extra))
-                         {:inputs #{} :outputs #{} :reads #{}}))
-         profile     (fn [{:keys [sym filename]} roles]
+                         {:inputs #{} :outputs #{} :reads #{} :unparsed? true}))
+         ;; a definition form `(s/def :k …)` DECLARES `:k`; it does not read it
+         def-forms   (:definition-forms opts)
+         defined-kw  (fn [{:keys [defined-by arg-strs ns filename]}]
+                       (when (and (seq def-forms) (contains? def-forms defined-by) (first arg-strs))
+                         (let [k (try (z/sexpr (z/of-string (first arg-strs)
+                                                            {:auto-resolve (bio/auto-resolver ns (get aliases filename))}))
+                                      (catch Exception _ nil))]
+                           (when (qualified-keyword? k) k))))
+         profile     (fn [{:keys [sym filename] :as var-def} roles]
                        (let [io* (get coupling sym {:read? false :write? false :source? false :sinks #{}})
-                             kws (into (into (:inputs roles) (:outputs roles)) (:reads roles))]
-                         {:sym        sym
-                          :file       filename
-                          :inputs     (:inputs roles)
-                          :outputs    (:outputs roles)
-                          :reads      (:reads roles)
-                          :writes     #{}
-                          :io         {:read? (:read? io*) :write? (:write? io*) :sinks (vec (:sinks io*))}
-                          :source?    (:source? io*)
-                          :provenance (zipmap kws (repeat #{:syntactic}))}))
+                             kws (into (into (:inputs roles) (:outputs roles)) (:reads roles))
+                             dk  (defined-kw var-def)]
+                         (cond-> {:sym        sym
+                                  :file       filename
+                                  :inputs     (:inputs roles)
+                                  :outputs    (cond-> (:outputs roles) dk (disj dk))
+                                  :reads      (cond-> (:reads roles) dk (disj dk))
+                                  :writes     #{}
+                                  :io         {:read? (:read? io*) :write? (:write? io*) :sinks (vec (:sinks io*))}
+                                  :source?    (:source? io*)
+                                  :provenance (zipmap kws (repeat #{:syntactic}))}
+                           dk                (assoc :declared-outputs #{dk} :defines-keyword dk)
+                           (:unparsed? roles) (assoc :unparsed? true))))
          pattern-vars (volatile! #{})
          state-syms   (volatile! {})
          profiles    (persistent!
@@ -252,6 +273,85 @@
                 (:vars normalized)))
        ;; shared mutable state: its mutators write it, everything referencing it reads it
        (get opts :state-supply? true) (stamp-state @state-syms call-usages)))))
+
+(defn- unparsed-backstop
+  "Returns `{kw #{var}}` — the keyword-index reader backstop (§28), applied only where the
+   positional classifier could not read a var's source (`:unparsed?` profiles: a var defined
+   inside another form, two forms on one row, a reader error). Every qualified keyword
+   clj-kondo saw inside such a var's row range is a READ of that var: we cannot tell its role,
+   so the var is named whenever the keyword is perturbed, and never credited with supplying it."
+  [normalized io-profiles]
+  (let [unparsed (into [] (filter #(:unparsed? (get io-profiles (:sym %)))) (:vars normalized))
+        by-file  (group-by :filename unparsed)]
+    (if (empty? unparsed)
+      {}
+      (reduce (fn [m {:keys [kw filename row]}]
+                (reduce (fn [m {r :row e :end-row sym :sym}]
+                          (if (and r row (<= r row (or e r)))
+                            (update m kw (fnil conj #{}) sym)
+                            m))
+                        m (get by-file filename)))
+              {} (ki/qualified-keyword-rows normalized)))))
+
+(defn- dependence-fn
+  "Returns the per-var slicer `blast/value-reach` asks (design §33): `(fn [var cause])` ->
+   `{:found? :keys :return :calls :literals}`, or nil when `var`'s form cannot be read or the
+   perturbation cannot be located in it (the caller then assumes it flows everywhere).
+
+   A var's form is re-read from `src-root` by its analysis row range and indexed once. The
+   `cause` is turned into slice origins: for a `:modified` changed var the sub-forms that
+   differ from its `:old-src` (an added var, or one changed at its root, is not sliced); for
+   stale `:callees` every reference to a symbol of that name; for perturbed `:keywords` their
+   read sites — a shared-state key `:state.<ns>/<var>` is a reference to `<var>`. The calls
+   the slice reports are resolved, by name, to the var's project callees in `call-graph`."
+  [{:keys [normalized src-root changed call-graph sinks opts]}]
+  (let [var-def    (into {} (map (juxt :sym identity)) (:vars normalized))
+        aliases    (reduce (fn [m {:keys [filename alias to]}]
+                             (cond-> m (and alias to) (assoc-in [filename alias] to)))
+                           {} (:namespace-usages normalized))
+        lines-of   (memoize (fn [filename]
+                              (try (with-open [r (jio/reader (absolute-path src-root filename))]
+                                     (vec (line-seq r)))
+                                   (catch Exception _ []))))
+        read-opts  (fn [sym] (let [{:keys [ns filename]} (var-def sym)]
+                               {:auto-resolve (bio/auto-resolver ns (get aliases filename))}))
+        index-of   (memoize
+                    (fn [sym]
+                      (when-let [{:keys [filename row end-row]} (var-def sym)]
+                        (let [lines (lines-of filename)
+                              slice (when (and row (seq lines))
+                                      (subvec lines (min (dec row) (count lines))
+                                              (min (or end-row row) (count lines))))]
+                          (when (seq slice)
+                            (slice/index-form (str/join "\n" slice) (read-opts sym)))))))
+        changed-by (into {} (map (juxt :sym identity)) changed)
+        seed-nodes (memoize
+                    (fn [sym]
+                      (let [{:keys [status old-src]} (changed-by sym)
+                            idx (index-of sym)
+                            old (when (and idx (= :modified status) old-src)
+                                  (slice/index-form old-src (read-opts sym)))]
+                        (when old (slice/changed-nodes old idx)))))
+        slice-opts {:function-macros (into slice/default-function-macros (map name) (:function-macros opts))
+                    :sink-names      (into #{}
+                                           (comp (filter (fn [[_ sink]] (contains? (:io sink) :write)))
+                                                 (map (comp name key)))
+                                           sinks)}
+        state-var  (fn [k] (when (some-> (namespace k) (str/starts-with? "state.")) (name k)))]
+    (fn [v {:keys [seed? callees keywords params?]}]
+      (when-let [idx (index-of v)]
+        (let [nodes (when seed? (seed-nodes v))]
+          (when-not (and seed? (or (empty? nodes) (some zero? nodes)))
+            (let [d     (slice/dependence idx
+                                          {:nodes    nodes
+                                           :symbols  (concat (map name callees) (keep state-var keywords))
+                                           :keywords (remove state-var keywords)
+                                           :params?  params?}
+                                          slice-opts)
+                  names (into #{} (map name) (:calls d))]
+              (assoc d
+                     :calls    (into #{} (filter #(contains? names (name %))) (get-in call-graph [:call-out v]))
+                     :literals (slice/literal-keywords idx)))))))))
 
 (def ^:private default-opts
   "General defaults (project-specifics come from `<repo-root>/.blast-radius.edn`)."
@@ -527,9 +627,12 @@
         ;; (6) changed vars over the git range.
         changed         (changed/changed-vars {:repo-root repo-root :ref-a ref-a :ref-b ref-b})
         ;; (7) global producer/consumer attribute graph (§28/§29).
+        ;;     The keyword-index reader join is applied only as a BACKSTOP for vars the
+        ;;     classifier could not read; everywhere else the positional roles are the readers.
+        backstop        (unparsed-backstop normalized io-profiles)
         attribute-graph (ag/build-attribute-graph {:declared-profiles declared
                                                    :io-profiles       io-profiles
-                                                   :kw-index          kw-index
+                                                   :kw-index          {:kw->vars backstop}
                                                    :dictionary        dictionary})
         ;; (8) source-gated inferred I/O (T4) and the merged effective profiles.
         inferred        (infer/inferred-io normalized call-graph io-profiles declared)
@@ -645,8 +748,17 @@
                 :fixes           (:fixes opts)
                 :rules           rules
                 :old-profiles    (:profiles old-side)
+                :pass-down-depth (:pass-down-depth opts)
+                ;; §33 dependence slice: labels each coupling :value / :effect (ordering only)
+                :dependence      (when (get opts :slicing true)
+                                   (dependence-fn {:normalized normalized :src-root src-root
+                                                   :changed changed :call-graph call-graph
+                                                   :sinks sinks :opts opts}))
+                :effect-only     (:effect-only opts)
                 :frontier        (cond-> {:dynamic-keyword-sites (dynamic-keyword-sites normalized)
                                           :sink-namespaces       (into #{} (keep namespace) (keys sinks))}
+                                   (seq backstop)      (assoc :unparsed-vars
+                                                              (count (into #{} (mapcat val) backstop)))
                                    (:skipped old-side) (assoc :old-side-skipped (:skipped old-side))
                                    (not (contains? rules :wire-writes))
                                    (assoc :wire-sinks-off (count wire-sinks)))
@@ -687,7 +799,20 @@
      * `:declaration-macros` - `{fq-macro-sym :resolver|:mutation|:attribute}`: project
                             wrapper macros that keep a stock declaration shape.
      * `:ownership-keywords` - the tenant-identity keyword(s) (§27.3 `:ownership` class;
-                            default `#{:company/id}`)."
+                            default `#{:company/id}`).
+     * `:dispatch-edges`  - `{registrar-fq-sym dispatcher-fq-sym}`: project registration
+                            calls and the fn that dispatches to what they register (§32.1).
+     * `:state-mutators`  - names of project fns that mutate their first argument, beyond
+                            `swap!`/`reset!`/… (rule `:state-supply`, §32.2).
+     * `:definition-forms`- fq symbols of forms `(head :some/key …)` that define that key
+                            (added to `default-definition-forms`: `clojure.spec.alpha/def`).
+     * `:pass-down-depth` - call hops rule `:pass-down-supply` looks ahead for a writer
+                            (default 2; 0 turns the rule off).
+     * `:slicing`         - false to skip the §33 dependence slice (no `:dependence` labels).
+     * `:function-macros` - names of project macros with a `defn` shape, so the slice knows
+                            their last body form is the value (added to the built-ins).
+     * `:effect-only`     - `:name` (default) keeps couplings the slice finds effect-only,
+                            ranked last; `:skip` leaves them out (disclosed)."
   [opts]
   (let [{:keys [refs out-file rad args]} (blast-inputs opts)
         [ref-a ref-b]   refs
@@ -725,6 +850,9 @@
     (when (seq (get-in result [:run :named-by-hop]))
       (println "Couplings by derivation hop:"
                (str/join ", " (map (fn [[h n]] (str "hop " h ": " n)) (get-in result [:run :named-by-hop])))))
+    (when (seq (get-in result [:run :named-by-dependence]))
+      (println "Couplings by dependence (§33):"
+               (str/join ", " (map (fn [[d n]] (str (name d) ": " n)) (get-in result [:run :named-by-dependence])))))
     (println "Recall frontier (§23/§25):")
     (run! (fn [line] (println "  -" (str line))) frontier)
     (.getPath out)))
@@ -766,6 +894,7 @@
    Repo defaults to the CURRENT DIRECTORY; project config is read from `.blast-radius.edn`.
    Flags (`--key value`): `--repo-root`, `--out-file`, `--paths a,b`, `--ns-prefixes a,b`,
    `--cache-dir`, `--kondo-bin`, `--cached-analysis`, `--extra-rules reader-callers,wire-writes`,
+   `--effect-only name|skip`, `--pass-down-depth n`, `--slicing false`,
    and the trust-list (§7 lever 2):
    `--trust-keywords :a/b,:c/d`, `--trust-vars ns/x,ns/y`, `--trust-namespaces a.b,c.d`."
   [& args]
@@ -790,6 +919,9 @@
                       (:ns-prefixes pairs) (update :ns-prefixes csv->vec)
                       (:paths pairs)       (update :paths csv->vec)
                       (:extra-rules pairs) (update :extra-rules csv->set keyword)
+                      (:effect-only pairs) (update :effect-only keyword)
+                      (:pass-down-depth pairs) (update :pass-down-depth parse-long)
+                      (:slicing pairs)     (update :slicing #(not= "false" %))
                       (= :commit (first refs)) (assoc :commit (second refs))
                       (and refs (not= :commit (first refs))) (assoc :ref-a (first refs) :ref-b (second refs))
                       (seq trust)          (assoc :trust-list trust))]

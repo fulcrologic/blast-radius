@@ -525,4 +525,9 @@ are the `:rules` / `:fixes` switches that ablate each line.
 | (RB′) from call-reached `x` | `:supply` tasks (rule `:stale-producers`) | conforms — previously absent |
 | T2 witness | `:hop`, `:stale-via`, `:via-keywords`, `:keywords {K {:producers …}}`, per-file `:change` origins | conforms — previously only `:via-keywords` |
 | `K ∈ SRC(v,·)` precision | T3 roles; query-position keywords are reads only (fix `:f6`, design §31.1) | conforms — previously a pull-pattern join key or query attribute counted as supply |
-| Issue 1 (any edit perturbs every `K` the var sources) | unchanged over-approximation; the §19 delta (`:appeared`/`:disappeared`/`:retained`) orders it | slack, ranked |
+| Issue 1 (any edit perturbs every `K` the var sources) | still named in full; the dependence slice (design §33) labels each coupling `:value` / `:effect` and ranks effect-only ones last, on top of the §19 delta | slack, **labeled** and ranked — never removed unless `:effect-only :skip` |
+| `V` (the unit of change is a var) | top-level forms that define no var are pseudo-vars (`forms/augment`, design §32.1) | conforms — previously a `defmethod` / `extend-type` / registration edit was no seed, or a phantom one |
+| `calls` (¬A3: dynamic dispatch) | synthetic call edges multimethod → method, protocol fn → implementation, configured dispatcher → registration (`forms/dispatch-edges`) | conforms for these three forms; other runtime dispatch stays on `F` |
+| `SRC(v,K)` through shared state | `K = :state.<ns>/<var>` written by mutators, read by referencers (rule `:state-supply`, design §32.2) | conforms — previously no edge |
+| `SRC(v,K)` when `v` passes the value to the writer | rule `:pass-down-supply` (design §32.3): writers within `:pass-down-depth` hops | over-approximates (nearness, not flow); the slice labels it. For data-reached `v` only under opt-in `:reader-pass-down` — **bounded by default** |
+| reader join for unreadable source | keyword-index backstop for `:unparsed?` vars only (design §32.4) | conforms; counted on `F` |

@@ -7,6 +7,7 @@
    [blast-radius.io-test]
    [blast-radius.review-test]
    [blast-radius.scenarios-test]
+   [blast-radius.slice-test]
    [clojure.test :as t]))
 
 (defn -main
@@ -14,6 +15,7 @@
   [& _]
   (let [result (t/run-tests 'blast-radius.blast-test 'blast-radius.config-test 'blast-radius.effects-test
                             'blast-radius.io-test
-                            'blast-radius.review-test 'blast-radius.scenarios-test)]
+                            'blast-radius.review-test 'blast-radius.scenarios-test
+                            'blast-radius.slice-test)]
     (shutdown-agents)
     (System/exit (if (t/successful? result) 0 1))))

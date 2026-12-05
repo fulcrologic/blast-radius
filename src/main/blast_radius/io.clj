@@ -472,7 +472,8 @@
                      (z/of-string var-form))
                    (catch Exception _ nil))]
      (if (nil? root)
-       {:inputs #{} :outputs #{} :reads #{}}
+       ;; `:unparsed?` lets the caller fall back to the keyword index for this var
+       {:inputs #{} :outputs #{} :reads #{} :unparsed? true}
        (classify-roles* root opts)))))
 
 ;;; ----------------------------------------------------------------------------

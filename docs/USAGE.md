@@ -65,7 +65,12 @@ count + recall frontier. Repo defaults to the current directory.
 - `--cache-dir DIR` — analysis cache location (default `<repo>/.blast-radius`).
 - `--kondo-bin PATH` — clj-kondo binary (default `clj-kondo`).
 - `--cached-analysis PATH` — use a prebuilt analysis EDN (skip per-ref analysis).
-- `--extra-rules reader-callers,wire-writes` — turn on opt-in rules (see below).
+- `--extra-rules reader-callers,wire-writes,reader-pass-down` — turn on opt-in rules (see below).
+- `--effect-only name|skip` — keep (default) or leave out couplings the dependence slice finds
+  effect-only.
+- `--pass-down-depth N` — call hops rule `:pass-down-supply` looks ahead for a writer
+  (default 2; 0 turns it off).
+- `--slicing false` — skip the dependence slice (no `:dependence` labels).
 
 ## Project config — `.blast-radius.edn`
 
@@ -88,8 +93,30 @@ macro is a silent recall hole):
                       myapp.pathom/defmutation :mutation    ; shape — :resolver | :mutation | :attribute
                       myapp.rad/defattr        :attribute}
  :component-macros   ["defscreen"]                          ; defsc-like macros (:query/:ident are reads)
- :ownership-keywords #{:tenant/id}}                         ; tenant identity (default #{:company/id})
+ :ownership-keywords #{:tenant/id}                          ; tenant identity (default #{:company/id})
+ :dispatch-edges     {re-frame.core/reg-event-fx            ; registrar -> the fn that dispatches to
+                      re-frame.core/dispatch}               ; what is registered with it
+ :state-mutators     ["update-cache!"]                      ; project fns that mutate their FIRST argument
+                                                            ; (beyond swap!/reset!/alter-var-root/…)
+ :definition-forms   #{myapp.schema/defkey}                 ; (head :some/key …) DEFINES that key
+                                                            ; (built in: clojure.spec.alpha/def)
+ :function-macros    ["defhandler"]}                        ; macros shaped like defn — the slice then
+                                                            ; knows their last body form is the value
 ```
+
+What these four teach it:
+
+- **`:dispatch-edges`** — multimethods and protocols are followed automatically (a multimethod
+  "calls" each `defmethod`, a protocol fn each implementation). A project's own registry is
+  not: name the registering call and the dispatching fn, and a changed handler makes the
+  dispatcher's callers stale.
+- **`:state-mutators`** — an atom / ref / volatile / dynamic var held in a `def` couples its
+  mutators to its readers under the key `:state.<ns>/<var>`. A var is recognized as state when
+  something mutates it through a known mutator.
+- **`:definition-forms`** — a changed spec names the users of its key; a changed writer of the
+  key does not name the spec.
+- **`:function-macros`** — without it, a top-level form the slicer does not recognize is opaque
+  (everything in it counts as flowing into its value), which is safe and less precise.
 
 A facade whose fn names differ from the library's goes in your own `:sinks-file` instead. Sink
 entries take `:io`, `:source?`, `:pattern-arg` (the 0-based position of a pull/query pattern —
@@ -99,8 +126,12 @@ Three further keys are for ablation/calibration:
 
 ```clojure
 {:fixes #{:f1 :f2 :f3 :f4 :f5 :f6}                               ; false-edge eliminations (all on)
- :rules #{:write-path-supply :stale-producers :old-side-supply}  ; supply-side role rules (all on)
- :extra-rules #{:reader-callers :wire-writes}}                   ; opt-in rules (all OFF by default)
+ :rules #{:write-path-supply :stale-producers :old-side-supply   ; supply-side role rules (all on)
+          :state-supply :pass-down-supply}
+ :extra-rules #{:reader-callers :wire-writes :reader-pass-down}  ; opt-in rules (all OFF by default)
+ :pass-down-depth 2                                              ; hops :pass-down-supply looks ahead
+ :slicing     true                                               ; the dependence slice (§33)
+ :effect-only :name}                                             ; :skip leaves effect-only couplings out
 ```
 
 Drop a key to measure what that rule costs or buys on your tree — e.g. `:rules` without
@@ -114,6 +145,8 @@ The opt-in rules widen the named set and are off until calibrated on your tree (
   that hands the value to a caller which persists it no longer ends the cascade).
 - `:wire-writes` — keywords a client sends in a Fulcro `transact!` are supply for the server
   code that reads them.
+- `:reader-pass-down` — a reader named through a keyword that hands the value to a writer
+  supplies that writer's keywords (by default only changed vars and their stale callers do).
 
 While either is off, the recall frontier says so.
 
@@ -124,7 +157,19 @@ While either is off, the recall frontier says so.
   `:disappeared`, or left `:retained`.
 - `:keywords` — each perturbed keyword once: `:producers` (who perturbed it), `:hop`, `:delta`.
 - `:candidates` — one per affected file; `:change` is the changed var(s) that file is reachable
-  from; each `:affects` entry has `:via-keywords`, `:stale-via` (call coupling), `:hop`, `:rank`.
+  from; each `:affects` entry has `:via-keywords`, `:stale-via` (call coupling), `:hop`, `:rank`
+  and `:dependence`.
+- `:dependence` (on affects and keywords) — `:value`: a changed value can arrive there, as far
+  as each var's own source shows. `:effect`: the changed code runs on that path but nothing it
+  computes arrives — e.g. the readers of a resolver's outputs when the only thing that changed
+  is a helper the resolver calls for logging. Effect-only couplings are **not removed**: they
+  are ranked last and counted in `:run :named-by-dependence` and on the frontier. Set
+  `:effect-only :skip` to leave them out. When the slicer cannot locate the change inside a
+  var, that var is not sliced and everything through it is `:value`.
+- A changed var's name may be a **pseudo-var** for a top-level form that defines no var:
+  `ns/defmethod<multi><dispatch>`, `ns/extend-type<T>`, `ns/reg!<evt.paid>`, `ns/ns`.
+- `:supply :passed-down {K #{writer}}` on a change — keywords the changed var does not
+  construct itself but supplies by handing a value to that writer.
 - `:run :recall-frontier` — what this run could not see. Besides the standing classes it lists
   the dynamic-keyword sites inside this change's radius, the registered sink namespaces, and
   any changed var that constructs keywords but was treated as a pure reader.

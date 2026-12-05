@@ -79,12 +79,22 @@ can be compared by the recall it buys and the radius it costs.
  :sink-ns-aliases    {myapp.db datomic.api}                       ; facade ns re-exporting an I/O lib
  :declaration-macros {myapp.pathom/defresolver :resolver}         ; wrapper macros, read by kind
  :component-macros   ["defscreen"]                                ; defsc-like macros
- :ownership-keywords #{:tenant/id}}                               ; tenant identity
+ :ownership-keywords #{:tenant/id}                                ; tenant identity
+ :dispatch-edges     {re-frame.core/reg-event-fx re-frame.core/dispatch} ; registrar -> dispatcher
+ :state-mutators     ["update-cache!"]                            ; fns that mutate their 1st arg
+ :definition-forms   #{myapp.schema/defattr-spec}                 ; (head :some/key …) defines the key
+ :function-macros    ["defhandler"]}                              ; macros shaped like defn
 ;; :sinks-file optional — defaults to the bundled Datomic/JDBC/HTTP/queue registry.
 ```
 
 An I/O boundary the tool does not know about is a silent recall hole: register facade
 namespaces (or, when the fn names differ, the facade fns in your own sinks file).
+
+Beyond calls and keywords, the radius follows the couplings plain Clojure creates by side
+effect: a `defmethod` / `extend-type` / top-level registration is a unit of change the
+dispatching function calls; an atom or dynamic var couples the code that mutates it to the
+code that reads it; a function that computes a value and hands it to a writer supplies what
+that writer persists.
 
 ## How it runs
 
@@ -95,13 +105,14 @@ On dataico (~3,800 files): **cold ≈80s, warm ≈16s** (analysis cache hit).
 ## Output
 
 ```clojure
-{:run {:refs […] :named-count N :named-by-hop {1 n, 2 m} :trust-list-excluded M :recall-frontier [...]}
+{:run {:refs […] :named-count N :named-by-hop {1 n, 2 m} :named-by-dependence {:value n :effect m}
+       :trust-list-excluded M :recall-frontier [...]}
  :changes  [{:sym … :file … :status :modified :write-coupled? true
-             :supply {:appeared #{…} :disappeared #{…} :retained #{…}}} …]
- :keywords {:invoice/total {:producers #{…} :hop 0 :delta :retained} …}
+             :supply {:appeared #{…} :disappeared #{…} :retained #{…} :passed-down {K #{writer}}}} …]
+ :keywords {:invoice/total {:producers #{…} :hop 0 :delta :retained :dependence :value} …}
  :candidates [{:change [{…}] :file "…"
                :affects [{:target-sym … :file … :via-keywords #{…} :stale-via #{…} :hop 1
-                          :rank … :rank-why {…}} …]}
+                          :dependence :value :rank … :rank-why {…}} …]}
               …]}
 ```
 
@@ -114,6 +125,10 @@ or LLM can adjudicate it without re-deriving the graph:
 - `:stale-via` — for a call-coupled target, the changed/stale callee(s) it depends on.
 - `:hop` — derivation depth (1 = directly coupled to a change). Adjudicate hop 1 first; a
   hop-2 coupling only matters if the hop-1 node it came through is really affected.
+- `:dependence` — `:value` when a changed value can actually arrive at the target, as far as
+  each var's source shows; `:effect` when the changed code merely runs on the path (a resolver
+  that logs through a changed helper does not change what its readers see). Effect-only
+  couplings stay named and are ranked last; `:effect-only :skip` leaves them out.
 - a candidate's `:change` — only the changed vars that file is actually reachable from.
 
 ## Development

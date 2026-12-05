@@ -5,3 +5,8 @@
 (defn read-result [e] (:calc/result e))
 (defn other-writer! [conn] (d/transact conn [{:calc/result 0}]))
 (defn build-result [v] {:calc/result v})
+(defn calc [x] (* x 10))
+(defn calc-and-store! [conn x] (store! conn (calc x)))
+(defn save-flag! [conn f] (d/transact conn [{:calc/flag f}]))
+(defn flag-after-calc! [conn x] (calc x) (save-flag! conn true))
+(defn read-flag [e] (:calc/flag e))

@@ -340,7 +340,8 @@
    modified candidates are restricted to vars whose NEW line range overlaps a diff hunk.
 
    Each record is `{:sym :file :line-range [r1 r2] :status :added|:removed|:modified
-   :old-sig :new-sig :diff}` (§19). `:line-range`/`:diff` come from the side where the var
+   :old-sig :new-sig :diff}` (§19); a `:modified` record also carries `:old-src`, the var's
+   source text at `ref-a` (what the dependence slicer diffs the new form against). `:line-range`/`:diff` come from the side where the var
    exists (ref-b for added/modified, ref-a for removed)."
   [{:keys [repo-root ref-a ref-b]}]
   (into []
@@ -397,6 +398,7 @@
                                              :status     :modified
                                              :old-sig    (some-> old-sig (subs 0 6))
                                              :new-sig    (some-> new-sig (subs 0 6))
+                                             :old-src    old-src
                                              :diff       diff})))))
                                defs-b)]
              (concat added removed mod))))

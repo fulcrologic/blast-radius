@@ -1376,7 +1376,13 @@ kind), `:component-macros`, `:ownership-keywords`. The dictionary no longer read
 
 A facade is worth registering even though the write-path walk already sees through it: without
 it the *caller* of the facade is not a known writer, so when a helper of that caller changes,
-rule `:stale-producers` has nothing to re-derive.
+rule `:stale-producers` has nothing to re-derive. Rule `:pass-down-supply` (§32.3) now closes
+that case unconfigured when the facade is within `:pass-down-depth` call hops; registering it
+remains the exact answer (it also marks pull patterns handed to the facade as reads).
+
+Later additions follow the same principle — the mechanism is general, the project's own names
+are configuration: `:dispatch-edges`, `:state-mutators`, `:definition-forms` (§32),
+`:function-macros`, `:pass-down-depth`, `:effect-only`, `:slicing` (§33).
 
 ### 31.5 Co-change recall from history (`blast-radius evaluate`)
 
@@ -1399,3 +1405,159 @@ over one build.
 - `:namespace-usages` reaches the plugins (alias-qualified keywords in declarations resolve).
 - A `defattr`'s `:type` is not a produced keyword.
 - Every stale caller carries `:stale-via`, not only those in the seeds' call closure.
+
+## 32. Coupling that does not travel through a var or a keyword
+
+§10's two edges assume the unit of change is a `def`'d var, that a call is a call, and that
+data flows under a keyword. Plain Clojure breaks each assumption without any framework. Each
+break below was reproduced as a one-edit probe before being fixed, and is covered by
+`effects_test.clj` (fixture app `fixtures/effects`).
+
+### 32.1 Code outside vars, and dynamic dispatch
+
+A top-level form that defines no var — `defmethod`, `extend-type` / `extend-protocol`, a
+registration call `(reg-event! :paid …)`, the `ns` form — was invisible on both sides: an edit
+to it produced no changed var (or a phantom one), and the keywords and calls inside it belonged
+to nobody. `blast-radius.forms` gives every such form a **pseudo-var**, named from its source
+text so that change detection (text at two refs) and graph construction (the analyzed tree)
+agree without sharing state:
+
+| form | pseudo-var |
+|---|---|
+| `(defmethod shapes/area :shape/circle …)` | `app.circle/defmethod<shapes.area><shape.circle>` |
+| `(extend-type String P …)` | `app.proto/extend-type<String>` |
+| `(reg! :evt/paid (fn …))` | `app.reg/reg!<evt.paid>` |
+| `(s/def :calc/result number?)` | `app.specs/s.def<calc.result>` |
+| `(ns app.flow …)` | `app.flow/ns` |
+
+`forms/augment` adds them to the analysis and attributes every caller-less usage to the var,
+real or pseudo, whose rows enclose it (this also recovers `defrecord` method bodies). From then
+on a pseudo-var is an ordinary var: it has a T3 profile, can be a writer, a reader, a seed.
+
+Dispatch is then a **call edge** (`forms/dispatch-edges`), because that is what it is at
+runtime:
+
+- a multimethod calls each of its `defmethod`s — so a changed method makes the multimethod, and
+  through it every caller, stale; an **added** method is a new seed with the same reach;
+- a protocol method calls every var that names its protocol (a record, an `extend-type`);
+- a configured dispatcher calls what is registered with it: `:dispatch-edges
+  {registrar dispatcher}` in `.blast-radius.edn` (re-frame's `reg-event-fx` → `dispatch`, a
+  handler table's `reg!` → its `dispatch!`). This one is project knowledge, so it is config.
+
+The `defmethod`'s own reference to the multimethod is a *registration*, not a call, and is
+dropped — otherwise every method would be stale whenever a sibling changed. A `defmethod`
+dispatch value and a keyword `defmulti` dispatch fn are **reads** (fix `:f6`).
+
+A changed `ns` form is a seed (`<ns>/ns`) with no reach of its own; what a changed `:require`
+*loads* is not analyzed and the recall frontier says so, naming the namespaces.
+
+### 32.2 Shared mutable state (rule `:state-supply`)
+
+`(def cache (atom {}))` couples the vars that `swap!` it to the vars that deref it with no
+call path and no keyword. So does a dynamic var between the code that `binding`s it and the
+code that reads it. The classifier records what each var mutates (the first argument of
+`swap!`, `reset!`, `vswap!`, `alter-var-root`, `send`, …, or a `binding` / `with-redefs`
+target); when that resolves to a var of the project, the var is **state**: its mutators write
+the key `:state.<ns>/<var>` and are writers, and every var that references it reads that key.
+From there it is ordinary edge (B) — derivation, ranking and the trust-list apply unchanged.
+`:state-mutators` names project fns that mutate their first argument.
+
+### 32.3 Values passed down (rule `:pass-down-supply`)
+
+`(defn compute-and-store! [conn x] (store! conn (* x 2)))` constructs no keyword, yet a change
+to it changes what is persisted under `:calc/result`. Supply was computed from what a var
+constructs itself, so this edit named nothing. Under the rule, a changed var and every caller
+stale by edge (A) also supplies, for the direct writers it reaches within `:pass-down-depth`
+call hops (default 2, `def` registries not walked):
+
+- the keywords such a writer **constructs** — the var computes the value, the writer names the
+  attribute; and
+- for a stale caller, the keywords it constructs **itself** — it names the attribute and hands
+  the map to a writer that stores whatever it is given. This is the unregistered-facade case:
+  §31.4's `:sink-ns-aliases` is no longer the only way to see through a project wrapper.
+
+Only *literal* construction counts on either side. A writer's inferred `:writes` (§21.3) are
+the union of what all its callers build, which for a shared facade is everything written
+anywhere. The same rule applied to data-reached readers is the opt-in `:reader-pass-down`,
+off by default for the reason `:reader-callers` is (§30.4). What a changed var passes down is
+recorded in `:changes[].supply :passed-down {K #{writer}}`.
+
+This rule over-names on purpose: it asks only whether a writer is *near*. Whether the changed
+value actually arrives there is §33's question.
+
+### 32.4 Keywords the reader resolves, comments, and unreadable source
+
+- `::k` and `::alias/k` were read with rewrite-clj's placeholder namespace and then dropped by
+  F1 — a writer of `{::total v}` supplied nothing. The classifier and the declaration plugins
+  now resolve them through the var's namespace and its file's aliases, to the same keyword
+  clj-kondo records on the reader side. (edamame resolves these too, but selects one
+  reader-conditional branch and offers no positional zipper; rewrite-clj already had the hook.)
+- Change detection ignores comments and `#_` forms, as it already ignored whitespace and
+  docstrings.
+- A **definition form** `(s/def :k …)` declares `:k` rather than reading it: a changed spec
+  names the users of its key, a changed writer of that key does not name the spec.
+  `:definition-forms` extends the built-in list (`clojure.spec.alpha/def`).
+- The keyword-index reader join (§28) had been disconnected by the normalized analysis shape:
+  readers came only from positional roles and declarations. Reconnecting it wholesale would
+  make every var that mentions `K` a reader of `K` — the co-occurrence over-match F2 and `:f6`
+  exist to remove. It is reconnected as a **backstop**: only for vars whose source the
+  classifier could not read (a var defined inside another form, two forms on one row). Every
+  keyword in such a var's rows is a read, none is supply, and the frontier counts them.
+
+## 33. The dependence slice — a changed value versus a mere effect
+
+Formal-model Issue 1: any edit to a var perturbs *every* keyword the var supplies, and a stale
+caller re-derives *all* of its outputs. That is why a changed logging helper named every
+client component reading any output of every resolver that logs, and why a one-key edit of a
+three-key map named the readers of all three. The reach is right to be complete; it was wrong
+to present these couplings as equals.
+
+`blast-radius.slice` asks the finer question from each var's own source: **does the
+perturbation that enters this var flow into what it produces?**
+
+- **Origins** — where the perturbation enters: the sub-forms that differ from the old source
+  (a changed var; structural diff, aligned on common prefix and suffix), every reference to a
+  stale callee, the read sites of a perturbed keyword, or the var's parameters.
+- **Flow** — from each origin *up* through the expressions containing it: into the value of a
+  map key (which confines it to that key), through a `let` binding to the uses of the bound
+  name, into the arguments of a call, into the test of a conditional (which then governs its
+  branches), and finally into the var's return value — or into a statement whose value is
+  discarded.
+
+The result is the set of keywords reached by value, whether the return value is reached, and
+which calls are handed a perturbed argument. `blast/value-reach` iterates this over the
+finished derivation: a var passes the perturbation **up** when it reaches its return value,
+**across** a keyword when it reaches that keyword's written value, and **down** (§32.3) when
+it is handed to a call on the path to a writer whose parameters reach the keyword.
+
+Every affect and every perturbed keyword then carries `:dependence`:
+
+- `:value` — a changed value can arrive here, as far as the source shows;
+- `:effect` — the changed code runs on the path, but nothing it computes arrives.
+
+**This is an ordering signal, not a filter (§7).** An effect-only coupling stays in the named
+set, ranked last (`blast/effect-rank-factor`), and the frontier counts them. A changed helper
+*can* break a caller that ignores its result — by throwing, by blocking, by a side effect the
+slice does not model — and the precision pass may still want to look. `:effect-only :skip`
+leaves them out for a project that prefers the shorter list; the frontier then says how many.
+
+Because it only orders, the slice leans one way throughout. An unknown call mixes its
+arguments and returns something opaque; only a short list of core collection builders and the
+registered write sinks are known to keep sibling entries independent. Locals are matched by
+name without scope. A mutable local handed to a tainted call is tainted. A top-level form of a
+shape the slicer does not know is opaque — `:function-macros` teaches it a project `defn`. And
+whenever an origin cannot be located in the form (a callee reached through a macro or a
+synthetic edge, a keyword consumed inside a data literal, an added var) the var is **not
+sliced**: everything it supplies counts as `:value`. A direct caller of a changed var is always
+`:value` — it runs the changed code itself.
+
+What it buys, on the probes that motivated it:
+
+| change | before | now |
+|---|---|---|
+| `log!`, called for effect by a resolver with three outputs | 3 client components, equal rank | the same 3, all `:effect` |
+| `fmt`, feeding one of the three outputs | 3, equal rank | 1 `:value`, 2 `:effect` |
+| one-key edit of the resolver's result map | 3, equal rank | 1 `:value`, 2 `:effect` |
+| a helper whose result a caller discards before writing a flag | reader of the flag not named | named (§32.3), `:effect` |
+
+`:slicing false` turns the pass off (no `:dependence` keys, no rank change).

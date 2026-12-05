@@ -6,3 +6,7 @@
 (defn uses-recall [k] (inc (recall k)))
 (defn with-tenant [t f] (binding [*tenant* (str t)] (f)))
 (defn tenant-label [] (str "T:" *tenant*))
+(defn bump! [a f] (swap! a f))
+(def hits (atom 0))
+(defn count-hit! [n] (bump! hits (fn [x] (+ x n))))
+(defn hits-so-far [] @hits)

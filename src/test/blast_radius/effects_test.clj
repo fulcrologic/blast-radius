@@ -1,9 +1,12 @@
 (ns blast-radius.effects-test
   "End-to-end scenarios for coupling that travels through SIDE EFFECTS rather than through a
    call or a keyword in a var (design §32): dynamic dispatch, load-time registration, shared
-   mutable state, auto-resolved keywords. Fixture app: `fixtures/effects`."
+   mutable state, auto-resolved keywords, values passed down to a writer — and for the
+   dependence slice that tells a changed VALUE from a mere effect (§33).
+   Fixture app: `fixtures/effects`."
   (:require
    [blast-radius.test-support :as t :refer [radius named affects changed-syms]]
+   [clojure.string :as str]
    [clojure.test :refer [deftest is testing use-fixtures]]))
 
 (use-fixtures :once (t/fixture-repo "fixtures/effects" {:ns-prefixes ["app."] :paths ["src/main"]}))
@@ -92,3 +95,90 @@
                        [[(str M "flow.clj") "(defn read-result [e] (:calc/result e))"
                          "(defn read-result [e] ;; a note\n  #_(ignored)\n  (:calc/result e))"]])]
     (is (empty? (:changes result)))))
+
+(defn- frontier-line [result fragment]
+  (some #(when (str/includes? % fragment) %) (get-in result [:run :recall-frontier])))
+
+(deftest values-passed-down-to-a-writer-are-supply
+  (testing "a changed var that constructs no keyword supplies what its callee writes"
+    (let [edit   [[(str M "flow.clj") "(store! conn (* x 2))" "(store! conn (* x 3))"]]
+          result (radius "pass-down" edit)
+          a      (affects result)]
+      (is (= #{:calc/result} (:via-keywords (a 'app.flow/read-result))))
+      (is (= :value (:dependence (a 'app.flow/read-result))) "the changed value is the argument")
+      (is (= '{:calc/result #{app.flow/store!}} (-> result :changes first :supply :passed-down)))
+      (testing "ablated with :pass-down-depth 0"
+        (is (not (contains? (named (radius "pass-down-off" edit {:pass-down-depth 0}))
+                            'app.flow/read-result))))))
+  (testing "a stale caller passes its changed callee's value down"
+    (let [result (radius "pass-down-stale"
+                         [[(str M "flow.clj") "(defn calc [x] (* x 10))" "(defn calc [x] (* x 11))"]])
+          a      (affects result)]
+      (is (= :value (:dependence (a 'app.flow/read-result))) "calc -> calc-and-store! -> store! -> :calc/result")
+      (is (contains? (get-in result [:keywords :calc/result :producers]) 'app.flow/calc-and-store!))
+      (testing "a caller that DISCARDS the value still reaches a writer, by effect only"
+        (is (= #{:calc/flag} (:via-keywords (a 'app.flow/read-flag))) "named: flag-after-calc! is stale and writes")
+        (is (= :effect (:dependence (a 'app.flow/read-flag))))
+        (is (= :effect (get-in result [:keywords :calc/flag :dependence])))
+        (is (< (:rank (a 'app.flow/read-flag)) (:rank (a 'app.flow/read-result))) "ranked below the value coupling")))))
+
+(deftest dependence-slice-separates-value-from-effect
+  (let [dep (fn [result sym] (:dependence ((affects result) sym)))]
+    (testing "a helper whose result the producer discards perturbs nothing it outputs"
+      (let [edit   [[(str M "res.clj") "(println \"LOG\" msg)" "(println \"LOG:\" msg)"]]
+            result (radius "slice-log-helper" edit)]
+        (is (= :value (dep result 'app.res/big)) "the direct caller runs the changed code")
+        (is (= [:effect :effect :effect] (map #(dep result %) '[app.ui/A app.ui/B app.ui/C]))
+            "still NAMED — the slice orders, it does not remove")
+        (is (= {:effect 3 :value 1} (get-in result [:run :named-by-dependence])))
+        (is (frontier-line result "effect-only couplings: 3 named"))
+        (testing ":effect-only :skip leaves them out, and says so"
+          (let [skipped (radius "slice-log-helper-skip" edit {:effect-only :skip})]
+            (is (= '#{app.res/big} (set (keys (named skipped)))))
+            (is (frontier-line skipped "effect-only couplings: 3 coupling(s)"))))
+        (testing ":slicing false labels nothing"
+          (is (nil? (dep (radius "slice-off" edit {:slicing false}) 'app.ui/A))))))
+    (testing "a helper feeding ONE output key perturbs that key"
+      (let [result (radius "slice-fmt-helper"
+                           [[(str M "res.clj") "(defn fmt [x] (str x))" "(defn fmt [x] (str x \"!\"))"]])]
+        (is (= [:value :effect :effect] (map #(dep result %) '[app.ui/A app.ui/B app.ui/C])))))
+    (testing "a one-key edit of a producer perturbs that key"
+      (let [result (radius "slice-one-key" [[(str M "res.clj") ":thing/b 2" ":thing/b 22"]])]
+        (is (= [:effect :value :effect] (map #(dep result %) '[app.ui/A app.ui/B app.ui/C])))))))
+
+(deftest definition-forms-declare-their-keyword
+  (testing "a changed spec names the users of its key"
+    (let [result (radius "spec-changed"
+                         [[(str M "specs.clj") "(s/def :calc/result number?)" "(s/def :calc/result pos-int?)"]])]
+      (is (= '#{app.specs/s.def<calc.result>} (changed-syms result)))
+      (is (= #{:calc/result} ((named result) 'app.flow/read-result)))))
+  (testing "a changed writer of that key does not name the spec"
+    (let [n (named (radius "spec-writer"
+                           [[(str M "flow.clj") "[{:calc/result 0}]" "[{:calc/result 1}]"]]))]
+      (is (contains? n 'app.flow/read-result))
+      (is (not (contains? n 'app.specs/s.def<calc.result>))))))
+
+(deftest unreadable-source-falls-back-to-the-keyword-index
+  (let [result (radius "backstop" [[(str M "flow.clj") "[{:calc/result 0}]" "[{:calc/result 2}]"]])]
+    (is (= #{:calc/result} ((named result) 'app.nested/inner-a))
+        "a var whose row range is not a readable form reads every keyword in it")
+    (is (frontier-line result "unread source: 1 var(s)"))))
+
+(deftest project-registrars-and-mutators-are-configurable
+  (testing ":dispatch-edges — the dispatcher calls what is registered with it"
+    (let [a (affects (radius "dispatch-edges"
+                             [[(str M "reg.clj") "{:evt/paid-at 1}" "{:evt/paid-at 3}"]]
+                             {:dispatch-edges '{app.reg/reg! app.reg/dispatch!}}))]
+      (is (= '#{app.reg/reg!<evt.paid>} (:stale-via (a 'app.reg/dispatch!))))
+      (is (contains? (:stale-via (a 'app.reg/fire!)) 'app.reg/dispatch!))))
+  (testing ":state-mutators — a project fn that mutates its first argument"
+    (let [edit [[(str M "state.clj") "(+ x n)" "(+ x n 1)"]]]
+      (is (not (contains? (named (radius "mutator-unknown" edit)) 'app.state/hits-so-far)))
+      (is (= #{:state.app.state/hits}
+             ((named (radius "mutator-known" edit {:state-mutators ["bump!"]})) 'app.state/hits-so-far))))))
+
+(deftest a-changed-ns-form-is-disclosed
+  (let [result (radius "ns-form"
+                       [[(str M "flow.clj") "(:require [datomic.api :as d])" "(:require [datomic.api :as d] [clojure.set])"]])]
+    (is (= '#{app.flow/ns} (changed-syms result)))
+    (is (frontier-line result "ns form changed in 1 namespace(s) (app.flow)"))))

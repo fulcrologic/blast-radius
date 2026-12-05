@@ -11,7 +11,12 @@
 ;;                  qualified-keyword schema (Datomic, next.jdbc :table/column), so §21
 ;;                  read-inference can recover the read-set. NOT for remote/stringly-typed
 ;;                  results (HTTP/queue), and NEVER on an outbound write.
-;;   :pattern-arg - opaque pull/query pattern arg position (recall-frontier report only).
+;;   :pattern-arg - 0-based position of the pull/query PATTERN argument. Keywords in a literal
+;;                  pattern there (or in the `def` passed there) are READS, never production
+;;                  (fix :f6): a pull pattern asks for attributes, it does not supply them.
+;;   :wire?       - a CLIENT -> SERVER send. Ignored unless rule `:wire-writes` is on (see
+;;                  `:extra-rules`), in which case the calling var is a WRITER of the keywords it
+;;                  constructs and the server code reading them is named.
 {;; ── Datomic client (datomic.client.api) ──
  datomic.client.api/transact    {:io #{:write}}
  datomic.client.api/q           {:io #{:read} :source? true}
@@ -30,6 +35,10 @@
  datomic.api/datoms         {:io #{:read} :source? true}
  datomic.api/index-range    {:io #{:read} :source? true}
  datomic.api/entity         {:io #{:read} :source? true}
+
+ ;; ── Fulcro client -> server (rule :wire-writes, off by default) ──
+ com.fulcrologic.fulcro.components/transact!  {:io #{:write} :wire? true}
+ com.fulcrologic.fulcro.components/transact!! {:io #{:write} :wire? true}
 
  ;; ── JDBC (next.jdbc) ──
  next.jdbc/execute!     {:io #{:read :write} :source? true}

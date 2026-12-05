@@ -20,6 +20,7 @@
    [blast-radius.keyword-index :as ki]
    [blast-radius.plugins :as plugins]
    [blast-radius.plugins.rad-resolvers :as rr]
+   [blast-radius.review :as review]
    [clojure.edn :as edn]
    [clojure.java.io :as jio]
    [clojure.java.shell :as shell]
@@ -58,6 +59,60 @@
     (transient {})
     call-usages)))
 
+(defn- usage-caller
+  "Returns the calling var symbol of call `usage`, or nil for a top-level usage."
+  [{:keys [from from-var]}]
+  (when (and from from-var) (symbol (str from) (str from-var))))
+
+(defn- written-syms
+  "Returns the symbols call `usage`'s callee may be WRITTEN as at the call site: through its
+   alias (`d/pull`), bare (referred) or fully qualified. clj-kondo records the alias but not
+   the literal text, so an un-aliased usage yields both remaining spellings."
+  [{:keys [alias to-ns callee]}]
+  (if alias
+    [(symbol (str alias) (str callee))]
+    [(symbol (str callee)) (symbol (str to-ns) (str callee))]))
+
+(defn- pattern-context
+  "Returns `{caller {:heads {written-sym arg-index} :refs {written-sym target-var}}}` for every
+   var that calls a sink carrying `:pattern-arg`: `:heads` is what `bio/classify-roles` needs
+   to find the pattern argument syntactically, `:refs` resolves a SYMBOL found there to the
+   var it names (a `def`-held pull pattern)."
+  [call-usages sinks]
+  (let [heads (reduce
+               (fn [acc {:keys [to] :as u}]
+                 (let [n      (:pattern-arg (get sinks to))
+                       caller (usage-caller u)]
+                   (if (and n caller)
+                     (reduce #(assoc-in %1 [caller :heads %2] n) acc (written-syms u))
+                     acc)))
+               {}
+               call-usages)]
+    (if (empty? heads)
+      heads
+      (reduce
+       (fn [acc {:keys [to-ns callee] :as u}]
+         (let [caller (usage-caller u)]
+           (if (contains? acc caller)
+             (reduce #(assoc-in %1 [caller :refs %2] (symbol (str to-ns) (str callee)))
+                     acc (written-syms u))
+             acc)))
+       heads
+       call-usages))))
+
+(defn- effective-rules
+  "Returns the role rules in force for run `opts`: `:rules` (default `blast/default-rules`)
+   plus any `:extra-rules` (from `blast/optional-rules`)."
+  [{:keys [rules extra-rules]}]
+  (into (set (or rules blast/default-rules)) extra-rules))
+
+(defn- io-options
+  "Returns the `fast-symbol-io` opts implied by run `opts`: fix `:f6` (query-position keywords
+   are reads) and the project's `:component-macros`."
+  [{:keys [fixes component-macros]}]
+  (cond-> {:query-reads? (contains? (or fixes blast/default-fixes) :f6)}
+    (seq component-macros) (assoc :component-macros (into #{} (map name) component-macros))))
+
 (defn- fast-symbol-io
   "Returns `{var-sym profile}` in the §17 shape `blast-radius.io/symbol-io` produces,
    but built for whole-repo scale: file source is read ONCE per file (vars sliced from
@@ -66,45 +121,76 @@
 
    This is a performance specialization of `symbol-io` for the runnable CLI — it does
    not change `io.clj`'s semantics, only the iteration strategy (single-pass coupling +
-   per-file read caching) so the pipeline completes against the full dataico tree."
-  [normalized sinks src-root]
-  (let [coupling   (sink-coupling-by-caller (:call-usages normalized) sinks)
-        ;; Cache file -> line vector so each file is read exactly once.
-        file->lines (volatile! {})
-        lines-of   (fn [filename]
-                     (or (get @file->lines filename)
-                         (let [path (absolute-path src-root filename)
-                               ls   (try
-                                      (with-open [r (jio/reader path)]
-                                        (vec (line-seq r)))
-                                      (catch Exception _ []))]
-                           (vswap! file->lines assoc filename ls)
-                           ls)))]
-    (persistent!
-     (reduce
-      (fn [acc {:keys [sym filename row end-row]}]
-        (let [lines (lines-of filename)
-              end   (or end-row row)
-              slice (when (and row (seq lines))
-                      (subvec lines (min (dec row) (count lines))
-                              (min end (count lines))))
-              src   (when (seq slice) (str/join "\n" slice))
-              roles (if src (bio/classify-roles src)
-                        {:inputs #{} :outputs #{} :reads #{}})
-              io*   (get coupling sym {:read? false :write? false :source? false :sinks #{}})
-              kws   (into (into (:inputs roles) (:outputs roles)) (:reads roles))]
-          (assoc! acc sym
-                  {:sym        sym
-                   :file       filename
-                   :inputs     (:inputs roles)
-                   :outputs    (:outputs roles)
-                   :reads      (:reads roles)
-                   :writes     #{}
-                   :io         {:read? (:read? io*) :write? (:write? io*) :sinks (vec (:sinks io*))}
-                   :source?    (:source? io*)
-                   :provenance (zipmap kws (repeat #{:syntactic}))})))
-      (transient {})
-      (:vars normalized)))))
+   per-file read caching) so the pipeline completes against the full dataico tree.
+
+   `opts`: `:query-reads?` (fix `:f6`, default true) and `:component-macros` are passed to
+   `bio/classify-roles`. With `:query-reads?`, each var's calls to `:pattern-arg` sinks locate
+   its pull/query patterns, and a `def` handed to one as a symbol is re-classified as a
+   pattern-holding var (all of its keywords are reads)."
+  ([normalized sinks src-root] (fast-symbol-io normalized sinks src-root {}))
+  ([normalized sinks src-root {:keys [component-macros] :as opts}]
+   (let [call-usages (:call-usages normalized)
+         coupling    (sink-coupling-by-caller call-usages sinks)
+         query-reads? (get opts :query-reads? true)
+         patterns    (if query-reads? (pattern-context call-usages sinks) {})
+         ;; Cache file -> line vector so each file is read exactly once.
+         file->lines (volatile! {})
+         lines-of    (fn [filename]
+                       (or (get @file->lines filename)
+                           (let [path (absolute-path src-root filename)
+                                 ls   (try
+                                        (with-open [r (jio/reader path)]
+                                          (vec (line-seq r)))
+                                        (catch Exception _ []))]
+                             (vswap! file->lines assoc filename ls)
+                             ls)))
+         source-of   (fn [{:keys [filename row end-row]}]
+                       (let [lines (lines-of filename)
+                             end   (or end-row row)
+                             slice (when (and row (seq lines))
+                                     (subvec lines (min (dec row) (count lines))
+                                             (min end (count lines))))]
+                         (when (seq slice) (str/join "\n" slice))))
+         roles-of    (fn [{:keys [sym] :as var-def} extra]
+                       (if-let [src (source-of var-def)]
+                         (bio/classify-roles src (merge {:query-reads?     query-reads?
+                                                         :component-macros component-macros
+                                                         :pattern-heads    (get-in patterns [sym :heads])}
+                                                        extra))
+                         {:inputs #{} :outputs #{} :reads #{}}))
+         profile     (fn [{:keys [sym filename]} roles]
+                       (let [io* (get coupling sym {:read? false :write? false :source? false :sinks #{}})
+                             kws (into (into (:inputs roles) (:outputs roles)) (:reads roles))]
+                         {:sym        sym
+                          :file       filename
+                          :inputs     (:inputs roles)
+                          :outputs    (:outputs roles)
+                          :reads      (:reads roles)
+                          :writes     #{}
+                          :io         {:read? (:read? io*) :write? (:write? io*) :sinks (vec (:sinks io*))}
+                          :source?    (:source? io*)
+                          :provenance (zipmap kws (repeat #{:syntactic}))}))
+         pattern-vars (volatile! #{})
+         profiles    (persistent!
+                      (reduce
+                       (fn [acc {:keys [sym] :as var-def}]
+                         (let [roles (roles-of var-def nil)]
+                           (when-let [syms (seq (:pattern-syms roles))]
+                             (vswap! pattern-vars into (keep (get-in patterns [sym :refs] {})) syms))
+                           (assoc! acc sym (profile var-def roles))))
+                       (transient {})
+                       (:vars normalized)))]
+     ;; second pass: a `def` used as a sink's pattern holds a pattern, not data
+     (if (empty? @pattern-vars)
+       profiles
+       (reduce
+        (fn [acc {:keys [sym] :as var-def}]
+          (if (contains? @pattern-vars sym)
+            (assoc acc sym (assoc (profile var-def (roles-of var-def {:pattern-var? true}))
+                                  :pattern-var? true))
+            acc))
+        profiles
+        (:vars normalized))))))
 
 (def ^:private default-opts
   "General defaults (project-specifics come from `<repo-root>/.blast-radius.edn`)."
@@ -169,15 +255,16 @@
    re-read source from (forms by `{:filename :row}`, file slices): the MATERIALIZED ref-b tree
    (so a historical commit's rows match its analysis), or `repo-root` when a `:cached-analysis`
    is supplied (then re-reads come from the working tree)."
-  [{:keys [repo-root cached-analysis ref-b cache-dir kondo-bin paths]}]
+  [{:keys [repo-root cached-analysis ref-b cache-dir kondo-bin paths] :as opts}]
   (if (and cached-analysis (.exists (jio/file cached-analysis)))
-    {:normalized (analysis/normalize (analysis/read-cached cached-analysis))
+    {:normalized (analysis/normalize (analysis/read-cached cached-analysis) opts)
      :src-root   repo-root}
     {:normalized (analysis/normalize
                   (analysis/analyze-ref repo-root ref-b (cond-> {}
                                                           cache-dir (assoc :cache-dir cache-dir)
                                                           kondo-bin (assoc :kondo-bin kondo-bin)
-                                                          paths     (assoc :paths paths))))
+                                                          paths     (assoc :paths paths)))
+                  opts)
      ;; ensure the ref-b tree exists (idempotent) and re-read source from it.
      :src-root   (analysis/materialized-tree-dir repo-root ref-b {:paths (or paths ["src"])})}))
 
@@ -187,7 +274,7 @@
    `defattr` seed carries the keyword(s) it PRODUCES on the supply side (§24 declaration-primary).
 
      * resolver / mutation -> `:declared-outputs` (its declared output EQL) and `:source?`/`:io`.
-     * `defattr`           -> produces its attribute keyword (`:type`), making the attr a source
+     * `defattr`           -> produces its attribute keyword (`:declares-keyword`), making the attr a source
                               of that keyword so a model change fires the data cascade (§28/§29).
 
    Declared production lands in `:declared-outputs` (NOT `:outputs`), kept DISTINCT from the
@@ -196,16 +283,14 @@
    the declared set."
   [declared]
   (reduce-kv
-   (fn [acc sym {:keys [outputs source? io type declares-keyword] :as prof}]
-     (let [attr-kw  (when (keyword? type) type)
-           dk       (when (keyword? declares-keyword) declares-keyword)
-           produced (into #{} (concat (when (coll? outputs) outputs)
-                                      (when attr-kw [attr-kw]) (when dk [dk])))]
+   (fn [acc sym {:keys [outputs source? io declares-keyword] :as prof}]
+     (let [dk       (when (keyword? declares-keyword) declares-keyword)
+           produced (into #{} (concat (when (coll? outputs) outputs) (when dk [dk])))]
        (assoc acc sym
               (cond-> {:sym sym :declared-outputs produced :reads (set (:inputs prof))
                        :io (or io {}) :source? (boolean (or source? (seq produced)))
                        :provenance :declared}
-                attr-kw (assoc :declares-keyword attr-kw)))))
+                dk (assoc :declares-keyword dk)))))
    {}
    declared))
 
@@ -237,29 +322,95 @@
      (reduce-kv (fn [acc sym prof] (update acc sym merge-profile prof)) io-profiles inferred)
      declared*)))
 
-(defn run
-  "Runs the full Blast Radius pipeline against a git repository and writes the
-   §23 candidate set to `:out-file`. Returns the path (string) to the written EDN.
+(defn- stamp-roles
+  "Returns `profiles` with the supply-side ROLE flags blast's `:write-path-supply` rule reads
+   (§10): `:writer?` when the var DIRECTLY calls a `:write` sink, `:write-path?` when it
+   forward-reaches one through project call edges. Both come from the T3 `io-profiles` sink
+   match (not the merged profile, whose `:io` a declaration may have overridden) and the
+   project-scoped `call-graph`. Only vars already present in `profiles` are stamped."
+  [profiles io-profiles call-graph]
+  (let [writers (into #{} (keep (fn [[s p]] (when (get-in p [:io :write?]) s))) io-profiles)
+        on-path (into writers (cg/transitive-callers call-graph writers))
+        stamp   (fn [m syms k] (reduce (fn [m s] (if (contains? m s) (assoc-in m [s k] true) m)) m syms))]
+    (-> profiles (stamp writers :writer?) (stamp on-path :write-path?))))
 
-   Idempotent: re-running with the same inputs reproduces the same file. The emitted
-   `blast-radius.edn` is the COMPLETE named set (§7 — name everything); it is never budget-
-   truncated or class-suppressed. The ONLY removal is the user's declared `:trust-list`,
-   disclosed on the §23 recall frontier printed to stdout.
+(defn- under-paths?
+  "True when repo-relative `file` lies under one of the analyzed `paths`."
+  [paths file]
+  (boolean (some (fn [p] (let [p (str/replace (str p) #"/+$" "")]
+                           (or (= file p) (str/starts-with? file (str p "/")))))
+                 paths)))
 
-   `opts` (merged over the dataico defaults) is a map of:
+(defn- old-side-profiles
+  "Returns `{:profiles {seed old-profile} :skipped reason?}` — the OLD-ref (`ref-a`) supply
+   profile of every changed var, for blast's `:old-side-supply` rule (§10 supply-side symmetry:
+   a production that DISAPPEARS perturbs its readers just as an appearing one does).
 
-     * `:repo-root`       - (required) the git working-tree root to analyze.
-     * `:ref-a` / `:ref-b`- the OLD/NEW git refs to compare.
-     * `:commit`          - a single commit; expands to `<commit>^..<commit>`.
-     * `:ns-prefixes`     - namespace-prefix strings scoping the call graph (e.g. `[\"dataico.\"]`).
-     * `:sinks-file`      - path to the curated sink registry (`resources/sinks.edn`).
-     * `:base-clj-path`   - path to the dataico CUD model file (synthetic edges, §22.1).
-     * `:out-file`        - where to write `blast-radius.edn`.
-     * `:trust-list`      - optional `{:keywords #{kw} :vars #{sym} :namespaces #{\"prefix\"}}`
-                            the user explicitly asserts unbreakable/out-of-scope (§7 lever 2).
-                            Defaults to `{}` ⇒ the complete named set; every exclusion is
-                            disclosed on the recall frontier.
-     * `:cached-analysis` - optional path to a cached clj-kondo analysis EDN (§12 fast path)."
+   Only the CHANGED FILES are linted at `ref-a` (clj-kondo resolves callee namespaces from each
+   file's own `ns` form, so sink matching and `:defined-by` hold without the rest of the tree);
+   the result is cached by tree-SHA + file-set, so this adds a small lint, not a second full
+   analysis. Each old profile carries its syntactic `:outputs`, its `:declared-outputs`, and
+   `:coupled?` — whether the OLD var was write-coupled within the old versions of the changed
+   files. An `:added` var gets `{}` (it produced nothing before). A removed/modified var that
+   the old analysis cannot see is left out (unknown). Any failure is non-fatal: `:skipped`
+   carries the reason and is disclosed on the recall frontier."
+  [{:keys [repo-root ref-a cache-dir kondo-bin paths ns-prefixes] :as opts} sinks changed]
+  (let [touched (filterv #(contains? #{:removed :modified} (:status %)) changed)
+        files   (into (sorted-set) (comp (map :file) (filter #(under-paths? paths %))) touched)
+        added   (into {} (comp (filter #(= :added (:status %))) (map (fn [c] [(:sym c) {}]))) changed)]
+    (if (empty? files)
+      {:profiles added}
+      (try
+        (let [files    (vec files)
+              norm     (analysis/normalize
+                        (analysis/analyze-ref repo-root ref-a
+                                              (cond-> {:paths files}
+                                                cache-dir (assoc :cache-dir cache-dir)
+                                                kondo-bin (assoc :kondo-bin kondo-bin)))
+                        opts)
+              src-root (analysis/materialized-tree-dir repo-root ref-a {:paths files})
+              io       (fast-symbol-io norm sinks src-root (io-options opts))
+              declared (declared->profiles (plugins/analyze-forms norm {:src-root    src-root
+                                                                        :macro-kinds (:declaration-macros opts)}))
+              graph    (cg/build-call-graph norm {:ns-prefixes ns-prefixes})
+              profiles (stamp-roles (reduce-kv (fn [acc sym prof] (update acc sym merge-profile prof)) io declared)
+                                    io graph)
+              old-of   (fn [sym]
+                         (when-let [p (get profiles sym)]
+                           (assoc (select-keys p [:outputs :declared-outputs])
+                                  :coupled? (blast/write-coupled?
+                                             p (map profiles (cg/transitive-callers graph #{sym}))))))]
+          {:profiles (into added (keep (fn [{:keys [sym]}] (when-let [p (old-of sym)] [sym p]))) touched)})
+        (catch Throwable t
+          {:profiles added
+           :skipped  (str "old ref " ref-a ": " (or (ex-message t) (.getName (class t))))})))))
+
+(defn- dynamic-keyword-sites
+  "Returns `[{:file :row :var}]` — every runtime keyword-construction site (`(keyword …)`) in
+   the analyzed tree (§6/§25 T1: a keyword built at runtime never joins the attribute graph).
+   `.cljc` usages reported once per language are de-duplicated by position."
+  [normalized]
+  (into []
+        (comp (filter #(contains? '#{clojure.core/keyword cljs.core/keyword} (:to %)))
+              (map (fn [{:keys [filename row col from from-var]}]
+                     {:file filename :row row :col col
+                      :var  (when (and from from-var) (symbol (str from) (str from-var)))}))
+              (distinct)
+              (map #(dissoc % :col)))
+        (:call-usages normalized)))
+
+(defn blast-inputs
+  "Builds everything `blast/blast-radius` needs for the range in `opts` (same `opts` as `run`):
+   analyzes the tree at ref-b, builds the call and attribute graphs, the effective I/O
+   profiles, the changed vars and their old-side supply. Returns
+
+     `{:refs [ref-a ref-b] :out-file path :opts merged-opts :rad rad-plugin-result-or-nil
+       :args {…}}`
+
+   where `:args` is the argument map for `blast/blast-radius` and `:opts` the options in force
+   (defaults < `.blast-radius.edn` < `opts`). Split out of `run` so a caller
+   can generate SEVERAL radii over one build — e.g. `blast-radius.evaluate` re-seeds the same
+   graphs with one changed file at a time."
   [opts]
   (let [repo-root       (or (:repo-root opts) (System/getProperty "user.dir"))
         ;; merge order: general defaults < project `.blast-radius.edn` < explicit opts.
@@ -283,13 +434,19 @@
         ;; (3) keyword index (row-range attribution, §20).
         kw-index        (ki/keyword-index (or (:analysis normalized) normalized))
         ;; (4) direct I/O profiles (T3) + declarative profiles (T5 plugins).
-        sinks           (bio/read-sinks (sinks-source repo-root sinks-file))
-        io-profiles     (fast-symbol-io normalized sinks src-root)
-        declared        (plugins/analyze-forms normalized {:src-root src-root})
+        rules           (effective-rules opts)
+        all-sinks       (bio/read-sinks (sinks-source repo-root sinks-file))
+        ;; rule `:wire-writes` (optional): client->server sinks count as write sinks only when on.
+        wire-sinks      (into #{} (keep (fn [[sym sink]] (when (:wire? sink) sym))) all-sinks)
+        sinks           (if (contains? rules :wire-writes) all-sinks (reduce dissoc all-sinks wire-sinks))
+        io-profiles     (fast-symbol-io normalized sinks src-root (io-options opts))
+        macro-kinds     (:declaration-macros opts)
+        declared        (plugins/analyze-forms normalized {:src-root src-root :macro-kinds macro-kinds})
         ;; (5) keyword dictionary (T1) — RAD universe widened with declared kws.
         declared-kws    (into #{} (keep :declares-keyword) (vals declared))
         dictionary      (dict/build-dictionary normalized kw-index
-                                               {:rad-attrs declared-kws})
+                                               {:rad-attrs          declared-kws
+                                                :ownership-keywords (:ownership-keywords opts)})
         ;; (6) changed vars over the git range.
         changed         (changed/changed-vars {:repo-root repo-root :ref-a ref-a :ref-b ref-b})
         ;; (7) global producer/consumer attribute graph (§28/§29).
@@ -323,7 +480,9 @@
                             (fill-file (keys (:call-out call-graph))))
         ;; (9) declarative seeds (defattr/defsc/…) — edge-(A) suppressed under F4 (§29 data edge).
         decl-macro?     (fn [{:keys [defined-by]}]
-                          (and defined-by (contains? blast/declarative-macro-names (name defined-by))))
+                          (and defined-by
+                               (or (contains? blast/declarative-macro-names (name defined-by))
+                                   (contains? macro-kinds defined-by))))
         declarative-vars (into #{} (comp (filter decl-macro?) (map :sym)) (:vars normalized))
         declarative-seeds (into #{} (filter declarative-vars) (map :sym changed))
         ;; F5 gate-vars: plain `def` DATA registries (call-staleness does not propagate through).
@@ -341,7 +500,6 @@
         var->declared-kws (into {}
                                 (keep (fn [[s p]]
                                         (let [ks (into #{} (concat
-                                                            (when (keyword? (:type p)) [(:type p)])
                                                             (when (keyword? (:declares-keyword p)) [(:declares-keyword p)])
                                                             (when (coll? (:outputs p)) (:outputs p))))]
                                           (when (seq ks) [s ks]))))
@@ -390,17 +548,74 @@
                                                   :outputs          (into (set (:outputs p)) (:minted-keywords rad))
                                                   :declared-outputs (into (set (:declared-outputs p)) (:minted-keywords rad))})))
                           effective)
+        ;; (9.7) supply-side ROLE flags (§10): who writes / is on a write path. Stamped last so
+        ;; neither a declaration's `:io` nor the RAD registry merge can mask the T3 sink match.
+        effective       (stamp-roles effective io-profiles call-graph)
+        ;; (9.8) OLD-ref supply of the changed vars (§10 supply-side symmetry; changed files only).
+        old-side        (when (contains? rules :old-side-supply)
+                          (old-side-profiles (assoc opts :ref-a ref-a) sinks changed))]
+    {:refs     [ref-a ref-b]
+     :out-file out-file
+     :opts     opts
+     :rad      rad
+     :args     {:changed         changed
+                :call-graph      call-graph
+                :attribute-graph attribute-graph
+                :inferred-io     effective
+                :io-profiles     effective
+                :dictionary      dictionary
+                :trust-list      trust-list
+                :fixes           (:fixes opts)
+                :rules           rules
+                :old-profiles    (:profiles old-side)
+                :frontier        (cond-> {:dynamic-keyword-sites (dynamic-keyword-sites normalized)
+                                          :sink-namespaces       (into #{} (keep namespace) (keys sinks))}
+                                   (:skipped old-side) (assoc :old-side-skipped (:skipped old-side))
+                                   (not (contains? rules :wire-writes))
+                                   (assoc :wire-sinks-off (count wire-sinks)))
+                :declarative-seeds declarative-seeds
+                :gate-vars       gate-vars}}))
+
+(defn run
+  "Runs the full Blast Radius pipeline against a git repository and writes the
+   §23 candidate set to `:out-file`. Returns the path (string) to the written EDN.
+
+   Idempotent: re-running with the same inputs reproduces the same file. The emitted
+   `blast-radius.edn` is the COMPLETE named set (§7 — name everything); it is never budget-
+   truncated or class-suppressed. The ONLY removal is the user's declared `:trust-list`,
+   disclosed on the §23 recall frontier printed to stdout.
+
+   `opts` (merged over the dataico defaults) is a map of:
+
+     * `:repo-root`       - (required) the git working-tree root to analyze.
+     * `:ref-a` / `:ref-b`- the OLD/NEW git refs to compare.
+     * `:commit`          - a single commit; expands to `<commit>^..<commit>`.
+     * `:ns-prefixes`     - namespace-prefix strings scoping the call graph (e.g. `[\"dataico.\"]`).
+     * `:sinks-file`      - path to the curated sink registry (`resources/sinks.edn`).
+     * `:base-clj-path`   - path to the dataico CUD model file (synthetic edges, §22.1).
+     * `:out-file`        - where to write `blast-radius.edn`.
+     * `:trust-list`      - optional `{:keywords #{kw} :vars #{sym} :namespaces #{\"prefix\"}}`
+                            the user explicitly asserts unbreakable/out-of-scope (§7 lever 2).
+                            Defaults to `{}` ⇒ the complete named set; every exclusion is
+                            disclosed on the recall frontier.
+     * `:cached-analysis` - optional path to a cached clj-kondo analysis EDN (§12 fast path).
+     * `:fixes` / `:rules`- optional subsets of `blast/default-fixes` / `blast/default-rules`
+                            (ablation); both default to ALL.
+     * `:extra-rules`     - optional subset of `blast/optional-rules` to turn ON in addition
+                            (`:reader-callers`, `:wire-writes`).
+     * `:component-macros`- names of the project's own `defsc`-like macros (their `:query` /
+                            `:ident` are reads, fix `:f6`).
+     * `:sink-ns-aliases` - `{wrapper-ns underlying-ns}`: project namespaces that re-export an
+                            I/O library under the same fn names (merged over the built-ins).
+     * `:declaration-macros` - `{fq-macro-sym :resolver|:mutation|:attribute}`: project
+                            wrapper macros that keep a stock declaration shape.
+     * `:ownership-keywords` - the tenant-identity keyword(s) (§27.3 `:ownership` class;
+                            default `#{:company/id}`)."
+  [opts]
+  (let [{:keys [refs out-file rad args]} (blast-inputs opts)
+        [ref-a ref-b]   refs
         ;; (10) blast radius generation (§23/§24/§25/§27).
-        result          (blast/blast-radius {:changed         changed
-                                             :call-graph      call-graph
-                                             :attribute-graph attribute-graph
-                                             :inferred-io     effective
-                                             :io-profiles     effective
-                                             :dictionary      dictionary
-                                             :trust-list      trust-list
-                                             :fixes           (:fixes opts)
-                                             :declarative-seeds declarative-seeds
-                                             :gate-vars       gate-vars})
+        result          (blast/blast-radius args)
         ;; Record the actual refs in the run metadata (audit/idempotence). RAD collisions are a
         ;; TOP-LEVEL section (§28.5) — they sort above ordinary candidates.
         result          (cond-> (assoc-in result [:run :refs-compared] [ref-a ref-b])
@@ -410,7 +625,8 @@
         affected        (count (:candidates result))
         collisions      (:collisions result)]
     (with-open [w (jio/writer out)]
-      (binding [*out* w]
+      (binding [*out* w
+                *print-namespace-maps* false]
         (pprint/pprint result)))
     (println "Blast Radius:" ref-a ".." ref-b)
     (when (seq collisions)
@@ -429,9 +645,37 @@
     (println "Affected files:" affected
              (str "(named couplings " (get-in result [:run :named-count])
                   ", trust-list excluded " (get-in result [:run :trust-list-excluded]) ")"))
+    (when (seq (get-in result [:run :named-by-hop]))
+      (println "Couplings by derivation hop:"
+               (str/join ", " (map (fn [[h n]] (str "hop " h ": " n)) (get-in result [:run :named-by-hop])))))
     (println "Recall frontier (§23/§25):")
     (run! (fn [line] (println "  -" (str line))) frontier)
     (.getPath out)))
+
+(defn- flag-pairs
+  "Returns `{:flag value}` for the `--flag value` pairs in `args`."
+  [args]
+  (into {}
+        (comp (partition-all 2)
+              (keep (fn [[k v]]
+                      (when (and k (str/starts-with? (str k) "--"))
+                        [(keyword (subs (str k) 2)) v]))))
+        args))
+
+(defn review-command
+  "`blast-radius review [<blast-radius.edn>] [--verdicts verdicts.edn] [--batch n]` — prints the
+   verdict-gated review plan (`blast-radius.review/plan`) as EDN: the candidates to adjudicate
+   next, those waiting on an open verdict, and those every path to which has been judged
+   `:clear`. The verdicts file is an EDN map `{var-sym :affected|:clear}`. Returns the plan."
+  [args]
+  (let [positional (take-while #(not (str/starts-with? (str %) "--")) args)
+        pairs      (flag-pairs (drop (count positional) args))
+        plan       (review/plan-files (or (first positional) (:out-file default-opts))
+                                      (:verdicts pairs)
+                                      (cond-> {} (:batch pairs) (assoc :batch (parse-long (:batch pairs)))))]
+    (binding [*print-namespace-maps* false]
+      (pprint/pprint plan))
+    plan))
 
 (defn -main
   "CLI entry point. Usage:
@@ -439,35 +683,38 @@
      blast-radius <A>..<B>            # compare two refs (e.g. $(git merge-base main HEAD)..HEAD)
      blast-radius <commit>            # a single commit (expands to <commit>^..<commit>)
      blast-radius <range> [--flags]
+     blast-radius review [<blast-radius.edn>] [--verdicts f.edn] [--batch n]
+     blast-radius evaluate [<rev>] [--commits n] [--max-files n] [--out-file f.edn]
 
    Repo defaults to the CURRENT DIRECTORY; project config is read from `.blast-radius.edn`.
    Flags (`--key value`): `--repo-root`, `--out-file`, `--paths a,b`, `--ns-prefixes a,b`,
-   `--cache-dir`, `--kondo-bin`, `--cached-analysis`, and the trust-list (§7 lever 2):
+   `--cache-dir`, `--kondo-bin`, `--cached-analysis`, `--extra-rules reader-callers,wire-writes`,
+   and the trust-list (§7 lever 2):
    `--trust-keywords :a/b,:c/d`, `--trust-vars ns/x,ns/y`, `--trust-namespaces a.b,c.d`."
   [& args]
-  (let [positional (remove #(str/starts-with? (str %) "--") (take-while #(not (str/starts-with? (str %) "--")) args))
-        flag-args  (drop (count positional) args)
-        pairs      (into {}
-                         (comp (partition-all 2)
-                               (keep (fn [[k v]]
-                                       (when (and k (str/starts-with? (str k) "--"))
-                                         [(keyword (subs (str k) 2)) v]))))
-                         flag-args)
-        csv->vec  (fn [s] (when s (mapv str/trim (str/split s #","))))
-        csv->set  (fn [s f] (when s (into #{} (map (comp f str/trim)) (str/split s #","))))
-        range-arg (first positional)
-        refs      (cond
-                    (and range-arg (str/includes? range-arg "..")) (str/split range-arg #"\.\.+")
-                    range-arg                                       [:commit range-arg])
-        trust     (cond-> {}
-                    (:trust-keywords pairs)   (assoc :keywords   (csv->set (:trust-keywords pairs) #(keyword (subs % 1))))
-                    (:trust-vars pairs)       (assoc :vars       (csv->set (:trust-vars pairs) symbol))
-                    (:trust-namespaces pairs) (assoc :namespaces (csv->set (:trust-namespaces pairs) identity)))
-        opts      (cond-> (dissoc pairs :trust-keywords :trust-vars :trust-namespaces)
-                    (:ns-prefixes pairs) (update :ns-prefixes csv->vec)
-                    (:paths pairs)       (update :paths csv->vec)
-                    (= :commit (first refs)) (assoc :commit (second refs))
-                    (and refs (not= :commit (first refs))) (assoc :ref-a (first refs) :ref-b (second refs))
-                    (seq trust)          (assoc :trust-list trust))]
-    (run opts)
-    (shutdown-agents)))
+  (case (first args)
+    "review"   (review-command (rest args))
+    ;; resolved at runtime: `blast-radius.evaluate` is built on this namespace
+    "evaluate" ((requiring-resolve 'blast-radius.evaluate/command) (rest args))
+    (let [positional (remove #(str/starts-with? (str %) "--") (take-while #(not (str/starts-with? (str %) "--")) args))
+          flag-args  (drop (count positional) args)
+          pairs      (flag-pairs flag-args)
+          csv->vec  (fn [s] (when s (mapv str/trim (str/split s #","))))
+          csv->set  (fn [s f] (when s (into #{} (map (comp f str/trim)) (str/split s #","))))
+          range-arg (first positional)
+          refs      (cond
+                      (and range-arg (str/includes? range-arg "..")) (str/split range-arg #"\.\.+")
+                      range-arg                                       [:commit range-arg])
+          trust     (cond-> {}
+                      (:trust-keywords pairs)   (assoc :keywords   (csv->set (:trust-keywords pairs) #(keyword (subs % 1))))
+                      (:trust-vars pairs)       (assoc :vars       (csv->set (:trust-vars pairs) symbol))
+                      (:trust-namespaces pairs) (assoc :namespaces (csv->set (:trust-namespaces pairs) identity)))
+          opts      (cond-> (dissoc pairs :trust-keywords :trust-vars :trust-namespaces)
+                      (:ns-prefixes pairs) (update :ns-prefixes csv->vec)
+                      (:paths pairs)       (update :paths csv->vec)
+                      (:extra-rules pairs) (update :extra-rules csv->set keyword)
+                      (= :commit (first refs)) (assoc :commit (second refs))
+                      (and refs (not= :commit (first refs))) (assoc :ref-a (first refs) :ref-b (second refs))
+                      (seq trust)          (assoc :trust-list trust))]
+      (run opts)))
+  (shutdown-agents))

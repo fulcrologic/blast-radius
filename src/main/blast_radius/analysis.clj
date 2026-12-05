@@ -38,21 +38,19 @@
   [raw-or-analysis]
   (or (:analysis raw-or-analysis) raw-or-analysis))
 
-(def ^:private wrapper-ns-aliases
-  "Project I/O-wrapper namespace aliases (§706 macro-aliasing recognition): dataico wraps
-   the datomic client behind `dataico.lib.datomic.api` (and a thin utils layer), so clj-kondo
-   resolves calls to the WRAPPER rather than the underlying sink. We canonicalize the wrapper
-   callee namespace to the real datomic API namespace so sink matching (§20) and the
-   per-var I/O profile see the true I/O boundary. The original (wrapper) namespace is kept
-   in `:to-ns` so the call graph's project scoping (§27.2) is unaffected."
+(def default-sink-ns-aliases
+  "Built-in I/O-wrapper namespace aliases (§706 macro-aliasing recognition). A project that
+   wraps an I/O library behind its own namespace (same fn names) makes clj-kondo resolve calls
+   to the WRAPPER rather than the underlying sink. Canonicalizing the wrapper callee namespace
+   to the real API namespace lets sink matching (§20) and the per-var I/O profile see the true
+   I/O boundary. The original (wrapper) namespace is kept in `:to-ns` so the call graph's
+   project scoping (§27.2) is unaffected.
+
+   These entries are the ones the tool was first calibrated with; a project adds its own
+   through `.blast-radius.edn :sink-ns-aliases` (merged over these). A wrapper whose fn NAMES
+   differ from the library's is registered in the project's sinks file instead."
   '{dataico.lib.datomic.api   datomic.api
     dataico.lib.datomic.utils datomic.api})
-
-(defn- canonical-callee-ns
-  "Returns the canonical callee namespace symbol for a resolved clj-kondo `to` namespace,
-   mapping recognized project I/O wrappers (§706) to their underlying API namespace."
-  [to]
-  (get wrapper-ns-aliases to to))
 
 (defn normalize
   "Normalizes a clj-kondo `raw-or-analysis` (either a full `run!` result or its
@@ -72,11 +70,20 @@
                                           project scoping (§27.2/§307).
                            - `:callee`    the bare callee var name symbol (clj-kondo `:name`).
                          `:from`/`:from-var` (caller ns / caller var) are passed through.
-     * `:keywords`     - `(:keywords analysis)`, the qualified-keyword occurrences."
-  [raw-or-analysis]
-  (let [{:keys [var-definitions var-usages keywords]} (analysis-of raw-or-analysis)
+     * `:keywords`     - `(:keywords analysis)`, the qualified-keyword occurrences.
+     * `:namespace-usages` - `(:namespace-usages analysis)`, passed through (the per-file
+                         alias map `plugins/analyze-forms` resolves macro heads with).
+
+   `opts`: `:sink-ns-aliases` — `{wrapper-ns underlying-ns}` merged over
+   `default-sink-ns-aliases`."
+  ([raw-or-analysis] (normalize raw-or-analysis {}))
+  ([raw-or-analysis {:keys [sink-ns-aliases]}]
+  (let [{:keys [var-definitions var-usages keywords namespace-usages]} (analysis-of raw-or-analysis)
+        aliases  (merge default-sink-ns-aliases sink-ns-aliases)
+        canonical-callee-ns (fn [to] (get aliases to to))
         var-defs (vec var-definitions)]
     {:var-defs    var-defs
+     :namespace-usages (vec namespace-usages)
      :vars        (mapv (fn [{:keys [ns name] :as v}]
                           (assoc v :sym (symbol (str ns) (str name))))
                         var-defs)
@@ -90,7 +97,7 @@
                                        :to     (symbol (str (canonical-callee-ns to))
                                                        (str name))))))
                         var-usages)
-     :keywords    (vec keywords)}))
+     :keywords    (vec keywords)})))
 
 (def ^:private cached-analysis
   "Memoized loader: reads a clj-kondo analysis EDN file (the `{:analysis …}` shape)
@@ -133,13 +140,17 @@
    read from that commit, not whatever the working tree happens to be."
   [repo-root ref {:keys [paths] :or {paths ["src"]}}]
   (let [sha (tree-sha repo-root ref)
-        tmp (str (System/getProperty "java.io.tmpdir") "/blast-radius-tree-" sha)]
+        tmp (str (System/getProperty "java.io.tmpdir") "/blast-radius-tree-" sha)
+        sq  (fn [x] (str "'" (str/replace (str x) "'" "'\\''") "'"))]
     (io/make-parents (io/file tmp "x"))
-    (doseq [p paths]
-      (let [cmd (format "git -C %s archive %s -- %s | tar -x -C %s" repo-root ref p tmp)
-            {:keys [exit err]} (shell/sh "bash" "-c" cmd)]
-        (when-not (zero? exit)
-          (throw (ex-info "git archive | tar failed" {:ref ref :path p :err err})))))
+    ;; ONE archive for all paths (a changed-file list can be hundreds of entries).
+    (let [cmd (format "git -C %s archive %s -- %s | tar -x -C %s"
+                      (sq repo-root) (sq ref) (str/join " " (map sq paths)) (sq tmp))
+          {:keys [exit err]} (shell/sh "bash" "-c" (str "set -o pipefail; " cmd))]
+      (when-not (zero? exit)
+        (throw (ex-info (str "could not read ref `" ref "` (git archive failed): "
+                             (first (str/split-lines (str/trim (str err)))))
+                        {:ref ref :paths paths :err err}))))
     (let [kondo-cfg (io/file repo-root ".clj-kondo")]
       (when (.exists kondo-cfg)
         (shell/sh "bash" "-c"
@@ -164,26 +175,35 @@
    the per-ref design needs; the result is cached, so the cost is paid once per tree.
 
    `opts`:
-     * `:paths`        - repo-relative subtrees to analyze (default `[\"src\"]`).
-     * `:cache-dir`    - where to store `analysis-<tree-sha>.edn` (default `<repo-root>/.blast-radius`).
+     * `:paths`        - repo-relative subtrees (or individual files) to analyze (default `[\"src\"]`).
+     * `:cache-dir`    - where to store `analysis-<tree-sha>-<paths-hash>.edn` (default
+                         `<repo-root>/.blast-radius`). The PATH SET is part of the key, so an
+                         analysis of some paths never answers for an analysis of others.
      * `:kondo-bin`    - native clj-kondo binary (default `\"clj-kondo\"` on PATH)."
   [repo-root ref {:keys [paths cache-dir kondo-bin] :or {paths ["src"] kondo-bin "clj-kondo"}}]
   (let [sha   (tree-sha repo-root ref)
         cdir  (or cache-dir (str repo-root "/.blast-radius"))
-        cfile (io/file cdir (str "analysis-" sha ".edn"))]
+        cfile (io/file cdir (str "analysis-" sha "-" (Integer/toHexString (hash (vec (sort paths)))) ".edn"))]
     (if (and sha (.exists cfile))
       (read-cached (.getPath cfile))
-      (let [tmp (materialized-tree-dir repo-root ref {:paths paths})]
+      (let [tmp  (materialized-tree-dir repo-root ref {:paths paths})
+            part (io/file cdir (str (.getName cfile) ".part"))
+            sq   (fn [x] (str "'" (str/replace (str x) "'" "'\\''") "'"))]
         (io/make-parents (.getPath cfile))
         ;; Native clj-kondo: its `:format :edn` output is itself `{:analysis … :findings …}`,
         ;; which `read-cached` (`(:analysis …)`) consumes directly. Run with cwd = the tree so
         ;; clj-kondo finds the copied `.clj-kondo` and emits repo-relative `:filename`s.
-        (let [lint-paths (str/join " " paths)
-              cmd (format "cd '%s' && %s --lint %s --config '{:output {:analysis {:keywords true} :format :edn}}' > '%s'"
-                          tmp kondo-bin lint-paths (.getPath cfile))
+        ;; The output goes to a `.part` file and is moved into the cache only once it holds an
+        ;; analysis, so a failed or interrupted lint can never poison the cache.
+        (let [cmd (format "cd %s && %s --lint %s --config '{:output {:analysis {:keywords true} :format :edn}}' > %s"
+                          (sq tmp) kondo-bin (str/join " " (map sq paths)) (sq (.getPath part)))
               {:keys [exit err]} (shell/sh "bash" "-c" cmd)]
           ;; clj-kondo exits non-zero (2/3) when it finds lint warnings — that is NOT a failure
-          ;; for our analysis use; only a missing/!=0-with-empty-output is.
-          (when (and (not (.exists cfile)) (not (zero? exit)))
-            (throw (ex-info "clj-kondo analysis failed" {:exit exit :err err})))
-          (read-cached (.getPath cfile)))))))
+          ;; for our analysis use; an output that is missing or carries no analysis is.
+          (let [analysis (when (and (.exists part) (pos? (.length part)))
+                           (try (kw-index/read-analysis part) (catch Exception _ nil)))]
+            (when-not (map? analysis)
+              (.delete part)
+              (throw (ex-info "clj-kondo analysis failed" {:exit exit :err err :ref ref :paths paths})))
+            (.renameTo part cfile)
+            analysis))))))

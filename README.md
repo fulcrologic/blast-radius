@@ -56,14 +56,35 @@ Writes `blast-radius.edn` — the complete ranked candidate set — and prints t
 count plus the **recall frontier** (the blind spots this run could not see: dynamic keywords,
 stringly-typed payloads, etc.).
 
+Two companion commands work on top of that:
+
+```bash
+blast-radius review blast-radius.edn --verdicts verdicts.edn   # what to adjudicate next
+blast-radius evaluate HEAD --commits 50                        # recall measured on git history
+```
+
+`review` takes the verdicts so far (`{my.ns/var :affected|:clear}`) and returns the candidates
+worth judging next, lowest hop first, and the ones that became moot because everything they
+were named through was judged `:clear`. `evaluate` replays past commits — seeding the radius
+with one changed file and checking it names the other files of that commit — so a rule or fix
+can be compared by the recall it buys and the radius it costs.
+
 ### Project config — `.blast-radius.edn`
 
 ```clojure
 {:ns-prefixes   ["myapp."]                          ; call-graph project scoping
  :paths         ["src/main"]                        ; trees to analyze
- :base-clj-path "src/main/myapp/cud_table.clj"}     ; optional dispatch table (synthetic edges)
+ :base-clj-path "src/main/myapp/cud_table.clj"      ; optional dispatch table (synthetic edges)
+ ;; teach it your project's own wrappers (all optional):
+ :sink-ns-aliases    {myapp.db datomic.api}                       ; facade ns re-exporting an I/O lib
+ :declaration-macros {myapp.pathom/defresolver :resolver}         ; wrapper macros, read by kind
+ :component-macros   ["defscreen"]                                ; defsc-like macros
+ :ownership-keywords #{:tenant/id}}                               ; tenant identity
 ;; :sinks-file optional — defaults to the bundled Datomic/JDBC/HTTP/queue registry.
 ```
+
+An I/O boundary the tool does not know about is a silent recall hole: register facade
+namespaces (or, when the fn names differ, the facade fns in your own sinks file).
 
 ## How it runs
 
@@ -74,14 +95,43 @@ On dataico (~3,800 files): **cold ≈80s, warm ≈16s** (analysis cache hit).
 ## Output
 
 ```clojure
-{:run {:refs […] :named-count N :trust-list-excluded M :recall-frontier [...]}
- :candidates [{:change {…} :file "…"
-               :affects [{:target-sym … :file … :via-keywords #{…} :rank … :rank-why {…}} …]}
+{:run {:refs […] :named-count N :named-by-hop {1 n, 2 m} :trust-list-excluded M :recall-frontier [...]}
+ :changes  [{:sym … :file … :status :modified :write-coupled? true
+             :supply {:appeared #{…} :disappeared #{…} :retained #{…}}} …]
+ :keywords {:invoice/total {:producers #{…} :hop 0 :delta :retained} …}
+ :candidates [{:change [{…}] :file "…"
+               :affects [{:target-sym … :file … :via-keywords #{…} :stale-via #{…} :hop 1
+                          :rank … :rank-why {…}} …]}
               …]}
 ```
 
-Each candidate is an affected file with its couplings, the connecting keyword(s), and a local
-rank for triage (ranking orders the set; it never removes).
+Each candidate is an affected file with its couplings and a local rank for triage (ranking
+orders the set; it never removes). Every coupling carries **why it was named**, so a reviewer
+or LLM can adjudicate it without re-deriving the graph:
+
+- `:via-keywords` — the connecting keyword(s); top-level `:keywords` says who perturbed each
+  one and whether this change made that production **appear**, **disappear**, or only edited it.
+- `:stale-via` — for a call-coupled target, the changed/stale callee(s) it depends on.
+- `:hop` — derivation depth (1 = directly coupled to a change). Adjudicate hop 1 first; a
+  hop-2 coupling only matters if the hop-1 node it came through is really affected.
+- a candidate's `:change` — only the changed vars that file is actually reachable from.
+
+## Development
+
+```bash
+clojure -M:test      # unit tests + end-to-end recall scenarios (needs git and clj-kondo on PATH)
+
+# run the engine from this checkout against another repo (no jar, no launcher):
+clojure -M -m blast-radius.cli main..HEAD --repo-root /path/to/app
+```
+
+The `blast-radius` launcher runs the engine jar of the release it pins; to use it with a local
+checkout set `BLAST_RADIUS_HOME` (and clear `~/.cache/blast-radius/<version>` once).
+
+The end-to-end scenarios (`src/test/blast_radius/scenarios_test.clj`) build a small fixture app
+in a throwaway git repo, commit one change at a time, and assert which vars the real pipeline
+names and through which keyword — the recall benchmark of design §15.10. To measure a change
+on a real codebase instead, run `blast-radius evaluate` there before and after (design §31.5).
 
 ## Documentation
 

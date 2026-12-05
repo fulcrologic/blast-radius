@@ -1221,3 +1221,181 @@ a declarative component that reads an attribute it did not declare (off props, n
 query) is uncovered — name it on the recall frontier ("declarative vars assumed complete
 w.r.t. their declared attributes"). For non-declarative vars, §24 union-not-subtract is
 unchanged.
+
+## 30. Supply-side roles, the derivation, and old-side supply (implementation alignment)
+
+A fixture audit (`src/test/fixtures/shop`, the §2 shape reduced to eight vars) showed the
+implemented edge (B) had drifted from §10 and from the formal model in four places. None was a
+modelling problem — the model already said the right thing; the code did not do it.
+
+### 30.1 What was wrong
+
+| Change made | §10 / formal model says | Implementation did |
+|---|---|---|
+| edit a function that only **writes** (`d/transact`, no read sink) | it is a source; its readers are the data blast | **named nothing** |
+| edit a **pure helper** of a writer / of a resolver | caller is stale (RA); the stale caller is a source (RB′) | named the caller, **stopped there** — no readers, nothing across the wire |
+| **delete** a resolver, or stop producing one output key | supply-side disappearance is symmetric to appearance | **named nothing** (`graph-delta` existed but was never called; only `ref-b` was analysed) |
+| edit a function that only **reads** (`d/q`) | pure reader: edge (A) only | **fanned out** on every keyword it mentions, then cascaded through resolvers to the client |
+
+The first and last rows are one bug. Edge (B) was gated on the profile flag `:source?`, which
+is the **T4 read-inference** notion (§21.1: "calls a `:source?` *read* sink") — not the §10
+notion ("on a *write* path, or declares output"). The two share a word and nothing else. The
+gate was therefore close to inverted for hand-written code, and correct only for declared
+vars (resolvers, `defattr`), which is why a RAD-dominant tree masked it.
+
+### 30.2 The role rules (`blast/default-rules`, each ablatable via `:rules`)
+
+- **`:write-path-supply`.** Two predicates replace the `:source?` gate.
+  `producer?` — the var declares output or *directly* calls a write sink; this is what lets a
+  **reached** var re-derive (its declared outputs + inferred `:writes`, F2/F3 unchanged).
+  `write-coupled?` — the gate for a **changed** var's own constructed keywords: it
+  forward-reaches a write sink (data flows *down* through callees), or is a `producer?`, or
+  has an edge-(A) stale caller that is a `producer?` (data flows *up* through its return value —
+  the tx-data builder, the resolver helper). A changed var that is none of these is a pure
+  reader *for this change* and keeps the §10/§27.4 prune.
+- **`:stale-producers`.** Formal-model (RB′) applied to **call**-reached vars: a stale caller
+  that is a `producer?` re-derives exactly as a data-reached reader already did. It was
+  inconsistent to cascade through a var reached by a keyword but not through one reached by a
+  call, which is the stronger dependency.
+- **`:old-side-supply`.** The changed **files** (only) are linted at `ref-a`; each changed
+  var's old produced set joins its seed supply. Cost is one small clj-kondo run, cached by
+  tree-SHA + file set — not a second full analysis. This also yields the §19 graph delta per
+  keyword — `:appeared` / `:disappeared` / `:retained` — which feeds ranking (`:adds` /
+  `:removes` outrank `:produces`): a reader of a key the change *stopped producing* is the
+  likeliest real break in the whole set.
+
+The pure-reader prune is now a real prune, so it is **disclosed**: any changed var that
+constructs keywords but was not treated as supply is listed on the recall frontier. It is wrong
+in exactly one case — a runtime-dispatched entry point whose dispatcher persists or sends its
+result (§10's edge-(A) hole, now also a supply-gate hole).
+
+### 30.3 The derivation is part of the output
+
+§9 makes provenance mandatory; the output had only `:via-keywords`, and a candidate's `:change`
+was the *entire* changed set whenever the affected file was not itself changed. The fixpoint is
+now one worklist over both edges that records how each var was reached:
+
+- per affect — `:hop` (derivation depth; a keyword costs no hop), `:stale-via` (the changed /
+  stale callee(s) a call-coupled target depends on), `:via-keywords`;
+- per perturbed keyword, once at top level — `:keywords {K {:producers :hop :delta}}`;
+- per changed var, once — `:changes [{… :write-coupled? :supply {:appeared :disappeared :retained}}]`;
+- per affected file — `:change` lists only the changed vars that file is *reachable from*.
+
+`:hop` is **provenance, not rank** (§27.3 stands: no distance in the score). Its purpose is the
+§11.1 contract — "ask at every node on the path": the precision pass can adjudicate hop *n*
+before spending on hop *n+1*, and deprioritise the sub-derivation under a node it judges
+unaffected. That turns the cascade's cost from O(closure) into O(actually-affected frontier)
+without removing anything from the named set (§7).
+
+### 30.4 What is still bounded (and now says so)
+
+Formal-model rule (RA) is applied to changed vars and their callers, **not** to data-reached
+readers: a reader that hands a perturbed value to a *caller* which persists it severs the
+cascade there. Applying RA everywhere multiplies the named set by the caller closure of every
+reader and needs calibration on a real tree before it can be a default, so it is implemented
+as the **opt-in** rule `:reader-callers` (§31.2). While it is off, the gap is printed on the
+recall frontier on every run rather than being an undisclosed divergence. Likewise the frontier's dynamic-keyword and sink-registry
+lines are now **measured** (site count, the sites inside this change's radius, the registered
+sink namespaces) instead of constant text.
+
+## 31. Precision levers, opt-in rules, review planning and calibration
+
+Follow-ups to §30. Each is either a false-edge elimination (§7 lever 1), an opt-in widening
+that is disclosed while off, or tooling *around* the named set. None of them shrinks the named
+set by likelihood.
+
+### 31.1 Query-position keywords are reads (fix `:f6`)
+
+The T3 classifier (§8/§20) decided a keyword's role from its immediate syntactic position:
+map key ⇒ output, `(:k x)` ⇒ read, anything else ⇒ both. That is wrong in exactly the places
+where code *asks for* data:
+
+- a pull pattern `[:invoice/total {:invoice/items [:item/amount]}]` — the join key is a map key,
+  so it was an **output**, and the leaf keywords were ambiguous (both);
+- a Datalog query `'[:find ?e :where [?e :invoice/total ?t]]` — every attribute was both;
+- a component's `:query` / `:ident` — the client's *demand* declaration (§28) read as supply;
+- `(= :status/open (:invoice/status x))`, `(contains? m :k)`, `case` test constants.
+
+Since a writer usually reads before it writes, this credited writers with supplying everything
+they query — the commonest source of false edge-(B) fan-out left after F1–F5. With `:f6` these
+positions are **read-only**:
+
+| Region | How it is recognized |
+|---|---|
+| Datalog query | a vector/map literal with a top-level `:find` |
+| component query | the `:query` / `:ident` value in the options map of `defsc` (or `:component-macros`) |
+| sink pattern | the argument at a registered sink's `:pattern-arg` (`sinks.edn`), thread-first aware; clj-kondo resolves the sink, the classifier matches the head symbol as written |
+| pattern var | a `def` passed by symbol at a `:pattern-arg` position — re-classified wholesale |
+| comparison | a direct argument of `=` / `not=` / `contains?` / `identical?`, or a `case` test |
+
+Anything not recognized stays "both" (recall-first). The readers side only gains: `:f6` moves
+a keyword from output to read and never drops one, and a pull-pattern join key — previously
+output-only, so the var asking for it was not a consumer of it — is now a read. Ablate with
+`:fixes` lacking `:f6`.
+
+### 31.2 Opt-in rules (`blast/optional-rules`, enabled with `:extra-rules`)
+
+Implemented, tested, and **off by default** because their cost in named-set size has not been
+measured on a large tree (§31.5 is the instrument for that):
+
+- `:reader-callers` — formal-model (RA) from data-reached readers (§30.4). The callers found
+  this way are kept apart from the seeds' own call closure, F5 still stops the walk at `def`
+  registries, and the trust-list is non-retracting for them. The frontier prints the
+  bounded-closure line when the rule is off and the number of callers it added when on.
+- `:wire-writes` — client → server parameters. A sink tagged `:wire? true` (Fulcro
+  `transact!`) counts as a write sink, so a client var that sends `{:discount/amount …}` in a
+  mutation is a writer of those keywords and the server code reading them is named. While off,
+  the frontier says how many wire sinks are registered but ignored. This depends on §31.1: the
+  same client vars are full of `:query` keywords that must not become supply.
+
+### 31.3 Verdict-gated review planning (`blast-radius review`)
+
+§11.1 asks the precision pass to adjudicate hop *n* before hop *n+1*. `blast-radius.review/plan`
+is that bookkeeping as pure data over a finished `blast-radius.edn` and the verdicts so far
+(`{var :affected|:clear}`):
+
+- **next** — unjudged candidates with a settled live parent (a changed var, or a var judged
+  `:affected`), lowest hop first;
+- **pending** — still live, but every live parent is itself unjudged;
+- **pruned** — no live derivation reaches them: every path to a change runs through a var
+  judged `:clear`, with the verdicts that cut them.
+
+A var's parents are read from the recorded derivation (§30.3): its `:stale-via` callees and the
+`:producers` of its `:via-keywords`. Nothing is removed from the named set — the plan only says
+what the review can skip. Only `:clear` ("behavior and output unaffected") prunes; a var that
+is affected but acceptable is `:affected`, because its readers still see different data. A
+parent the output does not describe is never assumed clear.
+
+### 31.4 Project-specific knowledge is configuration
+
+The values the tool was calibrated with remain the defaults, and each is now overridable in
+`.blast-radius.edn`: `:sink-ns-aliases` (facade namespaces re-exporting an I/O library),
+`:declaration-macros` (`{fq-macro :resolver|:mutation|:attribute}` — wrapper macros read by
+kind), `:component-macros`, `:ownership-keywords`. The dictionary no longer reads an implicit
+`/tmp/rad-kw.edn`.
+
+A facade is worth registering even though the write-path walk already sees through it: without
+it the *caller* of the facade is not a known writer, so when a helper of that caller changes,
+rule `:stale-producers` has nothing to re-derive.
+
+### 31.5 Co-change recall from history (`blast-radius evaluate`)
+
+§15.10's benchmark seeds known pairs in a fixture. `blast-radius.evaluate` adds a proxy measured
+on the project's own history: for each past commit that changed vars in several analyzed files,
+generate the radius of **one** file's changes against that commit's tree and check whether it
+names the **other** files of the commit. It reports directed recall, pair recall (named from
+either side — a writer names its readers, never the reverse) and radius size.
+
+Co-change has causes no static analysis sees, so the absolute number is bounded well below 1.
+The harness is a *relative* instrument: rerun it with a fix ablated or an opt-in rule on and
+compare recall against radius size. Each trial's `:missed` files are where to look for a real
+recall hole. `cli/blast-inputs` (graph building split out of `run`) lets it generate many radii
+over one build.
+
+### 31.6 Smaller corrections
+
+- The per-ref analysis cache key now includes the linted path set; a failed lint no longer
+  leaves a poisoned cache file.
+- `:namespace-usages` reaches the plugins (alias-qualified keywords in declarations resolve).
+- A `defattr`'s `:type` is not a produced keyword.
+- Every stale caller carries `:stale-via`, not only those in the seeds' call closure.

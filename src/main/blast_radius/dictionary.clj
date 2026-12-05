@@ -22,20 +22,20 @@
    [clojure.java.io :as io]
    [clojure.string :as str]))
 
-(def ^:private default-rad-kw-file
-  "Path to the pre-extracted RAD attribute universe (a set of keywords)."
-  "/tmp/rad-kw.edn")
+(def default-ownership-keywords
+  "The tenant-identity keyword(s) classed `:ownership` (§27.3) when a project names none in
+   `.blast-radius.edn :ownership-keywords`. The value the tool was first calibrated with."
+  #{:company/id})
 
 (defn read-rad-attrs
-  "Returns the RAD attribute universe as a `#{kw}` set read from `edn-file` (default
-   `/tmp/rad-kw.edn`), or `#{}` when the file is absent/unreadable."
-  ([] (read-rad-attrs default-rad-kw-file))
-  ([edn-file]
-   (let [f (io/file edn-file)]
-     (if (.exists f)
-       (with-open [r (io/reader f)]
-         (set (edn/read (java.io.PushbackReader. r))))
-       #{}))))
+  "Returns the RAD attribute universe as a `#{kw}` set read from `edn-file` (a pre-extracted
+   EDN set of keywords), or `#{}` when the file is absent."
+  [edn-file]
+  (let [f (io/file edn-file)]
+    (if (.exists f)
+      (with-open [r (io/reader f)]
+        (set (edn/read (java.io.PushbackReader. r))))
+      #{})))
 
 (defn- id-name?
   "True when the keyword `name` string denotes an identity attribute — exactly `id` or
@@ -47,24 +47,26 @@
   "Returns the auto-detected §27.3 signal-class of `kw` given the `rad-attrs` keyword set,
    using only local/syntactic signals:
 
-     * `:ownership` — `kw` is the tenant identity (`:company/id`).
+     * `:ownership` — `kw` is a tenant identity (`ownership`, default
+                      `default-ownership-keywords`), or a RAD attribute NAMED after one's
+                      entity (`:invoice/company` when `:company/id` is the tenant identity).
      * `:identity`  — `(name kw)` is `id` or ends with `-id`.
      * `:deprecated`— `(namespace kw)` starts with `entity` (legacy schema being removed).
      * `:specific`  — everything else (the genuinely-core attributes; ranked by IDF).
 
-   `rad-attrs` lets a caller widen ownership/deprecated detection in live mode (RAD
-   `ao/target` refs to the tenant identity, deprecated metadata); the dataico default below
-   keys off `:company/id` directly."
-  [kw rad-attrs]
-  (let [nm (name kw)
-        ns (or (namespace kw) "")]
-    (cond
-      (= kw :company/id)                 :ownership
-      (and (contains? (or rad-attrs #{}) kw)
-           (= nm "company"))             :ownership
-      (id-name? nm)                      :identity
-      (str/starts-with? ns "entity")     :deprecated
-      :else                              :specific)))
+   `rad-attrs` lets a caller widen ownership detection (RAD `ao/target` refs to the tenant
+   identity)."
+  ([kw rad-attrs] (auto-class kw rad-attrs default-ownership-keywords))
+  ([kw rad-attrs ownership]
+   (let [nm (name kw)
+         ns (or (namespace kw) "")]
+     (cond
+       (contains? ownership kw)           :ownership
+       (and (contains? (or rad-attrs #{}) kw)
+            (some #(= nm (namespace %)) ownership)) :ownership
+       (id-name? nm)                      :identity
+       (str/starts-with? ns "entity")     :deprecated
+       :else                              :specific))))
 
 (defn classify
   "Returns the §27.3 signal-class of `kw`. `classifier` is PLUGGABLE and overrides the
@@ -80,13 +82,14 @@
 
    Designed so the common cases — \"trust auto-detection\", \"here is a fn kw->class\", and
    \"here is a set of keywords I care about\" — all work."
-  [kw classifier rad-attrs]
-  (cond
-    (set? classifier) (if (contains? classifier kw)
-                        :specific
-                        (auto-class kw rad-attrs))
-    (ifn? classifier) (or (classifier kw) (auto-class kw rad-attrs))
-    :else             (auto-class kw rad-attrs)))
+  ([kw classifier rad-attrs] (classify kw classifier rad-attrs default-ownership-keywords))
+  ([kw classifier rad-attrs ownership]
+   (cond
+     (set? classifier) (if (contains? classifier kw)
+                         :specific
+                         (auto-class kw rad-attrs ownership))
+     (ifn? classifier) (or (classifier kw) (auto-class kw rad-attrs ownership))
+     :else             (auto-class kw rad-attrs ownership))))
 
 (defn idf
   "Returns the inverse-document-frequency weight `-log(df/N)` for a keyword occurring in
@@ -112,13 +115,17 @@
    Options map:
 
      * `:classifier`         — pluggable classifier (set or `kw->class` fn), see `classify`.
-     * `:rad-attrs`          — RAD attribute universe `#{kw}`; defaults to `read-rad-attrs`
-                               (or the plugins `:declares-keyword` set the caller passes in).
+     * `:rad-attrs`          — RAD attribute universe `#{kw}` (the plugins'
+                               `:declares-keyword` set, or `read-rad-attrs` of a file);
+                               defaults to none.
+     * `:ownership-keywords` — the tenant-identity keyword(s); defaults to
+                               `default-ownership-keywords`.
      * `:hub-file-threshold` — file-count above which a keyword is auto-flagged a hub
                                (default 100, the §27.2 >100-files band).
      * `:hub-keywords`       — manual `#{kw}` always added to `:hub-keywords`."
-  [_normalized kw-index {:keys [classifier rad-attrs hub-file-threshold hub-keywords]}]
-  (let [rad-attrs   (or rad-attrs (read-rad-attrs))
+  [_normalized kw-index {:keys [classifier rad-attrs hub-file-threshold hub-keywords ownership-keywords]}]
+  (let [rad-attrs   (or rad-attrs #{})
+        ownership   (if (seq ownership-keywords) (set ownership-keywords) default-ownership-keywords)
         threshold   (or hub-file-threshold 100)
         manual-hubs (or hub-keywords #{})
         kw->files   (:kw->files kw-index)
@@ -139,7 +146,7 @@
                                         :files   files
                                         :vars    vars
                                         :sources vars
-                                        :class   (classify kw classifier rad-attrs)})))
+                                        :class   (classify kw classifier rad-attrs ownership)})))
                       (transient {}) all-kws))
         auto-hubs   (into #{}
                           (comp (filter (fn [kw] (> (count (get kw->files kw)) threshold)))

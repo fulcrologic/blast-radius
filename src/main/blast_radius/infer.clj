@@ -1,9 +1,8 @@
 (ns blast-radius.infer
   "Tool 4 — neighbor inference, SOURCE-GATED (design §21 / §10).
 
-   This namespace implements the *source-gated* T4 inference described in §10 and §21.
-   It is a thin, declarative re-statement of `blast-radius.inferred-io` with the precise
-   public surface the §10 prune requires:
+   This namespace implements the *source-gated* T4 inference described in §10 and §21,
+   with the precise public surface the §10 prune requires:
 
    The single biggest prune (§10): **a pure reader contributes only edge (A) — its callers
    — and has NO data blast.** UI queries, pull/stub pattern vars, and attribute registries

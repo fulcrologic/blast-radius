@@ -1,0 +1,6 @@
+{:ns-prefixes     ["tally."]
+ :paths           ["src/main"]
+ ;; tally.db keeps datomic.api's function names and argument order
+ :sink-ns-aliases {tally.db datomic.api}
+ ;; what is registered with `on!` is run by `emit!`
+ :dispatch-edges  {tally.events/on! tally.events/emit!}}

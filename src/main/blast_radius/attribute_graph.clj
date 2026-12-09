@@ -44,6 +44,7 @@
      com.fulcrologic.rad.report/defsc-report
      com.wsscode.pathom.connect/defresolver
      com.wsscode.pathom3.connect.operation/defresolver
+     com.wsscode.pathom3.connect.operation/defmutation
      dataico.lib.pathom-wrappers/defresolver
      com.fulcrologic.fulcro.mutations/defmutation
      com.wsscode.pathom.connect/defmutation
@@ -91,12 +92,16 @@
   "Returns `{:produces #{K} :consumes #{K}}` for a non-declarative `profile` via §21
    co-occurrence. The var produces `K` when it carries `K` on the supply side
    (`:source?`/`:write?` with `K` in `:outputs`/`:writes`); it consumes `K` when `K` is in
-   `:reads` or `:inferred-reads`. Recall-first: a supply-side var that also reads keys is
-   still kept as a consumer of those read keys."
+   `:reads` or `:inferred-reads`, or in `:inputs` — a key destructured in the ARGUMENT VECTOR
+   (`[{:invoice/keys [total]}]`) is read from the argument exactly as `(:invoice/total m)`
+   reads it in the body, and is how a component macro's props are usually taken apart.
+   Recall-first: a supply-side var that also reads keys is still kept as a consumer of those
+   read keys."
   [profile]
   (let [outputs (set (:outputs profile))
         writes  (set (:writes profile))
-        reads   (set/union (set (:reads profile)) (set (:inferred-reads profile)))
+        reads   (set/union (set (:reads profile)) (set (:inferred-reads profile))
+                           (set (:inputs profile)))
         supply? (boolean (or (:source? profile)
                              (get-in profile [:io :write?])
                              (seq writes)))
@@ -153,6 +158,8 @@
      * `:kw-index` - the `blast-radius.keyword-index` result; its `:kw->vars` is the §28
        recall-backstop reader join: every var a keyword co-occurs in is a `:syntactic`
        consumer of `K` (recall-first, never subtracted, §24).
+     * `:body-readers?` - rule `:declared-body-reads`: a declarative var ALSO consumes the
+       keywords its body reads (its `:io-profiles` entry), not only its declared inputs.
      * `:dictionary` - (optional, reserved) the §13/§18 keyword dictionary; accepted for
        signature stability, not yet consulted here.
 
@@ -160,7 +167,7 @@
    CLJS unifies a server producer with its client consumers with no call-graph path between
    them. Declarative vars (§29) contribute ONLY their declared attribute set (precision bet);
    all three layers UNION for keyword membership (§24)."
-  [{:keys [declared-profiles io-profiles kw-index _dictionary]}]
+  [{:keys [declared-profiles io-profiles kw-index body-readers? _dictionary]}]
   (let [declared-syms (set (keys declared-profiles))
         ;; 1. declaration-primary layer (authoritative for declarative vars)
         g1 (reduce-kv
@@ -173,7 +180,13 @@
             (fn [g sym profile]
               (if (or (contains? declared-syms sym)
                       (declarative-profile? profile))
-                g
+                ;; rule `:declared-body-reads` (optional): what the BODY of a declaration
+                ;; reads — a hand-written resolver that pulls a stored attribute and derives
+                ;; its output from it — is consumed as well as what it declares.
+                (if body-readers?
+                  (merge-roles g sym {:consumes (set/union (set (:reads profile)) (set (:inputs profile)))}
+                               :syntactic)
+                  g)
                 (let [prov (if (or (seq (:inferred-reads profile))
                                    (seq (:writes profile)))
                              :inferred :syntactic)]

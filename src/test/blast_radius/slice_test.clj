@@ -27,7 +27,8 @@
     (is (:found? d))
     (is (empty? (:keys d)))
     (is (nil? (:return d)))
-    (is (= '#{log!} (:calls d)))))
+    ;; the stale callee is where the perturbation comes FROM: nothing perturbed is handed to it
+    (is (empty? (:calls d)))))
 
 (deftest a-map-entry-confines-the-taint-to-its-key
   (is (= {:keys #{:thing/a} :return :contained}
@@ -125,3 +126,32 @@
     (is (= [3] (ids "(defn f [x] (g x 2))" "(defn f [x] (g x 3))")))
     (is (= ['y] (ids "(defn f [x] (g x))" "(defn f [x] (g x y))")) "an insertion")
     (is (= [nil] (ids "(defn f [x] (g x y))" "(defn f [x] (g x))")) "a removal marks the enclosing form")))
+
+(deftest a-call-made-for-its-effect-returns-nothing
+  (testing "what is handed to a printing function goes no further"
+    (let [d (edit "(defn info! [msg] (println \"[info]\" msg))" "\"INFO\"" "\"[info]\"")]
+      (is (:found? d))
+      (is (nil? (:return d)))
+      (is (empty? (:calls d)))))
+  (testing "a configured void call in tail position is not a returned value"
+    (let [src "(defn save! [x] (log/info \"saving\" (fmt x)))"]
+      (is (= :opaque (:return (dep src {:symbols ["fmt"]}))))
+      (is (nil? (:return (dep src {:symbols ["fmt"]} {:void-calls #{"log/info"}})))))))
+
+(deftest a-registration-form-confines-the-taint
+  (let [src "(bus/on! :evt/paid (fn [e] (store! [{:inv/paid-at (now) :inv/status :paid}])))"
+        d   (dep src {:symbols ["now"]} {:sink-names #{"store!"}})]
+    (testing "the key written from the changed value, and the key the handler is registered under"
+      (is (= #{:inv/paid-at :evt/paid} (:keys d))))
+    (testing "the registrar is handed the handler"
+      (is (contains? (:calls d) 'bus/on!)))))
+
+(deftest a-stale-callee-is-not-handed-its-own-result
+  (let [d (dep "(defn f [conn x] (store! conn {:a/b (calc x)}))" {:symbols ["calc"]} {:sink-names #{"store!"}})]
+    (is (= #{:a/b} (:keys d)))
+    (is (contains? (:calls d) 'store!))
+    (is (not (contains? (:calls d) 'calc)))))
+
+(deftest a-rebound-var-is-handed-the-value
+  (let [d (dep "(defn with-tenant [t f] (binding [*tenant* (pick t)] (f)))" {:symbols ["pick"]})]
+    (is (contains? (:calls d) '*tenant*))))

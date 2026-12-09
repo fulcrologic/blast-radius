@@ -181,3 +181,42 @@
       (let [r (reach cg ag profiles ['app/save!] {:rules on :gate-vars #{'app/persist!}})]
         (is (contains? (:reached r) 'app/persist!))
         (is (not (contains? (:reached r) 'app/main)))))))
+
+(deftest builder-supplies-what-a-nearby-caller-hands-to-a-writer
+  ;; orchestrate! -> build (pure, constructs :inv/total), orchestrate! -> store! (writer);
+  ;; build -> round (the changed helper)
+  (let [cg       (call-graph ['app/orchestrate! 'app/build] ['app/orchestrate! 'app/store!] ['app/build 'app/round])
+        profiles {'app/round        {}
+                  'app/build        {:outputs #{:inv/total}}
+                  'app/orchestrate! {:write-path? true}
+                  'app/store!       {:writer? true :write-path? true}}
+        ag       (readers {:inv/total ['app/report]})]
+    (testing "caller-writers finds the caller that hands values to a writer"
+      (is (= {'app/orchestrate! #{'app/store!}} (blast/caller-writers cg profiles 'app/build 2 #{})))
+      (is (empty? (blast/caller-writers cg profiles 'app/build 0 #{}))))
+    (testing "a changed builder is on the supply side"
+      (let [r (reach cg ag profiles ['app/build])]
+        (is (get-in r [:seed-supply 'app/build :coupled?]))
+        (is (contains? (:reached r) 'app/report))))
+    (testing "a builder that is only STALE supplies what it constructs, recorded as :built-for"
+      (let [r (reach cg ag profiles ['app/round])]
+        (is (contains? (:reached r) 'app/report))
+        (is (= #{'app/build} (get-in r [:kw-producers :inv/total])))
+        (is (= {:writers #{'app/store!} :through #{'app/orchestrate!}}
+               (get-in r [:built-for 'app/build :inv/total])))))
+    (testing "ablating the rule restores the pure-reader prune"
+      (let [rules (disj blast/default-rules :builder-supply)]
+        (is (not (contains? (:reached (reach cg ag profiles ['app/build] {:rules rules})) 'app/report)))
+        (is (not (contains? (:reached (reach cg ag profiles ['app/round] {:rules rules})) 'app/report)))))))
+
+(deftest pass-down-reaches-through-the-function-that-names-the-attribute
+  ;; handler -> record! (constructs :pay/amount) -> audit! (writer, constructs :audit/at)
+  (let [cg       (call-graph ['app/handler 'app/record!] ['app/record! 'app/audit!])
+        profiles {'app/handler {:write-path? true}
+                  'app/record! {:outputs #{:pay/amount} :write-path? true}
+                  'app/audit!  {:outputs #{:audit/at} :writer? true :write-path? true}}
+        pd       (blast/pass-down-keys cg profiles 'app/handler 2 #{} #(set (:outputs %)) false)]
+    (is (= {:writers #{'app/audit!} :through #{'app/record!} :builders #{'app/record!}}
+           (get pd :pay/amount)))
+    (is (= {:writers #{'app/audit!} :through #{'app/record!}} (get pd :audit/at)))
+    (is (empty? (blast/pass-down-keys cg profiles 'app/handler 1 #{} #(set (:outputs %)) false)))))

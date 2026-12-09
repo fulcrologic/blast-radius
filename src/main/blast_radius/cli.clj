@@ -116,6 +116,17 @@
    with `:definition-forms` in `.blast-radius.edn`."
   '#{clojure.spec.alpha/def cljs.spec.alpha/def})
 
+(def default-void-fns
+  "Functions and macros called only for their EFFECT — what they are handed goes nowhere
+   (design §33). The dependence slice does not carry a changed value through a call of one,
+   so a log line in tail position is not mistaken for a returned value. Extend with
+   `:void-fns` in `.blast-radius.edn`."
+  (into #{}
+        (for [n '[clojure.tools.logging taoensso.timbre]
+              l '[trace debug info warn error fatal report
+                  tracef debugf infof warnf errorf fatalf reportf]]
+          (symbol (str n) (str l)))))
+
 (defn- io-options
   "Returns the `fast-symbol-io` opts implied by run `opts`: fix `:f6` (query-position keywords
    are reads), the project's `:component-macros`, `:state-mutators` and `:definition-forms`."
@@ -169,6 +180,8 @@
                        (update ps caller #(-> %
                                               (update :outputs into ks)
                                               (assoc :state-writes ks)
+                                              ;; a writer ONLY of state stores no caller's map
+                                              (cond-> (not (get-in % [:io :write?])) (assoc :state-only-writer? true))
                                               (assoc-in [:io :write?] true)
                                               (tag ks)))))
                    $ writes)))))
@@ -332,6 +345,21 @@
                             old (when (and idx (= :modified status) old-src)
                                   (slice/index-form old-src (read-opts sym)))]
                         (when old (slice/changed-nodes old idx)))))
+        void-fns   (into default-void-fns (:void-fns opts))
+        ;; the void functions as a var's own file writes them: `ns/f`, `alias/f`, and bare `f`
+        ;; inside the namespace that defines it
+        void-calls (memoize
+                    (fn [filename ns]
+                      (let [alias-of (reduce-kv (fn [m a to] (update m to (fnil conj #{}) a))
+                                                {} (get aliases filename))]
+                        (into #{}
+                              (mapcat (fn [f]
+                                        (let [fns (symbol (namespace f))]
+                                          (cond-> (into [(str f)]
+                                                        (map #(str % "/" (name f)))
+                                                        (alias-of fns))
+                                            (= fns ns) (conj (name f))))))
+                              void-fns))))
         slice-opts {:function-macros (into slice/default-function-macros (map name) (:function-macros opts))
                     :sink-names      (into #{}
                                            (comp (filter (fn [[_ sink]] (contains? (:io sink) :write)))
@@ -347,7 +375,8 @@
                                            :symbols  (concat (map name callees) (keep state-var keywords))
                                            :keywords (remove state-var keywords)
                                            :params?  params?}
-                                          slice-opts)
+                                          (let [{:keys [filename ns]} (var-def v)]
+                                            (assoc slice-opts :void-calls (void-calls filename ns))))
                   names (into #{} (map name) (:calls d))]
               (assoc d
                      :calls    (into #{} (filter #(contains? names (name %))) (get-in call-graph [:call-out v]))
@@ -518,7 +547,9 @@
    the old analysis cannot see is left out (unknown). Any failure is non-fatal: `:skipped`
    carries the reason and is disclosed on the recall frontier."
   [{:keys [repo-root ref-a cache-dir kondo-bin paths ns-prefixes] :as opts} sinks changed]
-  (let [touched (filterv #(contains? #{:removed :modified} (:status %)) changed)
+  (let [rules   (effective-rules opts)
+        depth   (or (:pass-down-depth opts) 2)
+        touched (filterv #(contains? #{:removed :modified} (:status %)) changed)
         files   (into (sorted-set) (comp (map :file) (filter #(under-paths? paths %))) touched)
         added   (into {} (comp (filter #(= :added (:status %))) (map (fn [c] [(:sym c) {}]))) changed)]
     (if (empty? files)
@@ -544,7 +575,10 @@
                          (when-let [p (get profiles sym)]
                            (assoc (select-keys p [:outputs :declared-outputs])
                                   :coupled? (blast/write-coupled?
-                                             p (map profiles (cg/transitive-callers graph #{sym}))))))]
+                                             p (map profiles (cg/transitive-callers graph #{sym}))
+                                             (boolean
+                                              (and (contains? rules :builder-supply)
+                                                   (seq (blast/caller-writers graph profiles sym depth #{}))))))))]
           {:profiles (into added (keep (fn [{:keys [sym]}] (when-let [p (old-of sym)] [sym p]))) touched)})
         (catch Throwable t
           {:profiles added
@@ -633,6 +667,7 @@
         attribute-graph (ag/build-attribute-graph {:declared-profiles declared
                                                    :io-profiles       io-profiles
                                                    :kw-index          {:kw->vars backstop}
+                                                   :body-readers?     (contains? rules :declared-body-reads)
                                                    :dictionary        dictionary})
         ;; (8) source-gated inferred I/O (T4) and the merged effective profiles.
         inferred        (infer/inferred-io normalized call-graph io-profiles declared)
@@ -806,11 +841,14 @@
                             `swap!`/`reset!`/… (rule `:state-supply`, §32.2).
      * `:definition-forms`- fq symbols of forms `(head :some/key …)` that define that key
                             (added to `default-definition-forms`: `clojure.spec.alpha/def`).
-     * `:pass-down-depth` - call hops rule `:pass-down-supply` looks ahead for a writer
-                            (default 2; 0 turns the rule off).
+     * `:pass-down-depth` - call hops rules `:pass-down-supply` and `:builder-supply` look
+                            for a writer (default 2; 0 turns both off).
      * `:slicing`         - false to skip the §33 dependence slice (no `:dependence` labels).
      * `:function-macros` - names of project macros with a `defn` shape, so the slice knows
                             their last body form is the value (added to the built-ins).
+     * `:void-fns`        - fq symbols of fns/macros called only for their effect, so the
+                            slice carries nothing through a call of one (added to
+                            `default-void-fns`: `clojure.tools.logging`, timbre).
      * `:effect-only`     - `:name` (default) keeps couplings the slice finds effect-only,
                             ranked last; `:skip` leaves them out (disclosed)."
   [opts]

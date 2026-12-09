@@ -3,6 +3,7 @@
   (:require
    [blast-radius.blast-test]
    [blast-radius.config-test]
+   [blast-radius.demo-test]
    [blast-radius.effects-test]
    [blast-radius.io-test]
    [blast-radius.review-test]
@@ -13,7 +14,8 @@
 (defn -main
   "Runs every test namespace and exits non-zero on any failure or error."
   [& _]
-  (let [result (t/run-tests 'blast-radius.blast-test 'blast-radius.config-test 'blast-radius.effects-test
+  (let [result (t/run-tests 'blast-radius.blast-test 'blast-radius.config-test
+                            'blast-radius.demo-test 'blast-radius.effects-test
                             'blast-radius.io-test
                             'blast-radius.review-test 'blast-radius.scenarios-test
                             'blast-radius.slice-test)]

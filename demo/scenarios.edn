@@ -1,0 +1,286 @@
+;; One edit per scenario, each made to the `tally` app under `src/`.
+;;
+;;   :name   the scenario (also its branch in the sandbox repository)
+;;   :about  what is edited and which coupling the edit exercises
+;;   :edits  [[file old-text new-text] …] — `old-text` occurs in the file; its first
+;;           occurrence is replaced
+;;   :opts   run options merged over `.blast-radius.edn` (an opt-in rule, mostly)
+;;   :expect what the radius must say (see `blast-radius.demo/check`); a few telling
+;;           couplings, not the whole radius — run the scenario to see that
+;;   :gap    a coupling that exists and is NOT named with these options, and why
+[;; ---------------------------------------------------------------------------
+ ;; values on their way to a writer
+ ;; ---------------------------------------------------------------------------
+ {:name   "tx-data-builder"
+  :about  "The pure function that builds an invoice's totals changes its tax rate. It writes nothing and calls nothing that writes: its caller `recalculate!` hands the map to `store-totals!`."
+  :edits  [["src/main/tally/invoice.clj" "(money/tax-for net 0.20M)" "(money/tax-for net 0.21M)"]]
+  :expect {:changed   #{tally.invoice/compute-totals}
+           :named     {tally.invoice/recalculate!     {:stale-via #{tally.invoice/compute-totals} :hop 1}
+                       tally.payment/balance          {:via #{:invoice/total} :dependence :value}
+                       tally.invoice/open-invoices    {:via #{:invoice/total}}
+                       tally.ui.invoice/InvoiceTotals {:via #{:invoice/total}}}
+           ;; the tax feeds the total; the subtotal is built beside them from nothing that changed
+           :keywords  {:invoice/total    {:delta :retained :dependence :value}
+                       :invoice/tax      {:dependence :value}
+                       :invoice/subtotal {:dependence :effect}}
+           :not-named [tally.resolvers/invoice-totals]}
+  :gap    "`resolvers/invoice-totals` reads the stored total in its body and derives `:invoice/balance` and `:invoice/display-total` from it. A declaration consumes only its declared input by default, so it is not named. See `tx-data-builder-body-reads`."}
+
+ {:name   "tx-data-builder-body-reads"
+  :about  "The same change with the opt-in rule that makes a resolver a reader of what its body reads."
+  :edits  [["src/main/tally/invoice.clj" "(money/tax-for net 0.20M)" "(money/tax-for net 0.21M)"]]
+  :opts   {:extra-rules #{:declared-body-reads}}
+  :expect {:named {tally.resolvers/invoice-totals {:via #{:invoice/total}}
+                   tally.ui.invoice/InvoiceTotals {:via #{:invoice/total :invoice/balance :invoice/display-total}}}}}
+
+ {:name   "helper-of-a-builder"
+  :about  "A rounding helper changes. `compute-totals` uses it to build the totals that `recalculate!` hands to a writer; other callers use it for other things."
+  :edits  [["src/main/tally/money.clj" "RoundingMode/HALF_UP" "RoundingMode/HALF_EVEN"]]
+  :expect {:changed  #{tally.money/round2}
+           :named    {tally.invoice/compute-totals   {:stale-via #{tally.money/round2} :hop 1 :dependence :value}
+                      tally.invoice/recalculate!     {:stale-via #{tally.invoice/compute-totals} :hop 2}
+                      tally.resolvers/invoice-totals {:stale-via #{tally.money/fmt}}
+                      tally.payment/balance          {:via #{:invoice/total} :dependence :value}
+                      tally.ui.invoice/InvoiceTotals {:via #{:invoice/total :invoice/display-total}}
+                      tally.payment/paid-total       {:via #{:payment/amount}}}
+           ;; `compute-totals` did not change; it builds the total for a caller that stores it
+           :keywords {:invoice/total {:producers #{tally.invoice/compute-totals tally.resolvers/invoice-totals}
+                                      :built-for #{tally.invoice/store-totals! tally.db/transact}}}}}
+
+ {:name   "value-passed-down"
+  :about  "`set-due-in!` constructs no keyword: it computes a date and hands it to the function that writes it under `:invoice/due-date`."
+  :edits  [["src/main/tally/invoice.clj" "(* days 86400000)" "(* days 86400000) 3600000"]]
+  :expect {:changed     #{tally.invoice/set-due-in!}
+           :passed-down {:invoice/due-date #{tally.invoice/store-due! tally.db/transact}}
+           :named       {tally.invoice/overdue? {:via #{:invoice/due-date} :dependence :value}
+                         tally.report/aging-row {:via #{:invoice/due-date}}}}}
+
+ {:name   "handler-to-builder-to-writer"
+  :about  "The server mutation changes the currency it hands to `payment/record!`, which builds the payment and has an audited wrapper store it. The attribute is named in the function in the middle."
+  :edits  [["src/main/tally/resolvers.clj" ":currency currency})" ":currency (or currency \"USD\")})"]]
+  :expect {:changed     #{tally.resolvers/pay-invoice}
+           :passed-down {:payment/amount #{tally.audit/record!}}
+           :named       {tally.payment/paid-total {:via #{:payment/amount} :dependence :value}
+                         tally.audit/recent       {:via #{:audit/actor}}}}}
+
+ {:name   "auto-resolved-keywords"
+  :about  "A helper feeds a value stored under `::receipt-no` (and beside `::model/source`, an alias-resolved keyword), through a write wrapper that is not a registered sink."
+  :edits  [["src/main/tally/payment.clj" "(str \"R-\" n)" "(str \"RCPT-\" n)"]]
+  :expect {:changed  #{tally.payment/receipt-number}
+           :named    {tally.payment/record! {:stale-via #{tally.payment/receipt-number} :hop 1}
+                      tally.payment/receipt {:via #{:tally.payment/receipt-no} :dependence :value}}
+           :keywords {:tally.payment/receipt-no {:dependence :value}}}}
+
+ {:name   "writer-stops-writing"
+  :about  "The handler that marks an invoice paid stops stamping the payment time. Nothing new is written; something no longer is."
+  :edits  [["src/main/tally/events/handlers.clj" "\n                                  :invoice/paid-at (java.util.Date.)}" "}"]]
+  :expect {:keywords {:invoice/paid-at {:delta :disappeared}}
+           :named    {tally.ui.invoice/InvoiceStatus {:via #{:invoice/paid-at}}}}}
+
+ ;; ---------------------------------------------------------------------------
+ ;; value or only effect
+ ;; ---------------------------------------------------------------------------
+ {:name   "logging-helper"
+  :about  "The logging function changes what it prints. Much of the app runs it; nothing uses what it returns."
+  :edits  [["src/main/tally/log.clj" "(println \"INFO\" msg kvs)" "(println \"[info]\" msg kvs)"]]
+  :expect {:changed  #{tally.log/info!}
+           :named    {tally.resolvers/invoice-totals {:stale-via #{tally.log/info!} :hop 1 :dependence :value}
+                      tally.notify/send!             {:dependence :effect}
+                      tally.payment/record!          {:dependence :effect}
+                      tally.payment/balance          {:dependence :effect}
+                      tally.ui.invoice/InvoiceTotals {:dependence :effect}}
+           :frontier ["effect-only couplings"]}}
+
+ {:name   "logging-helper-skip-effects"
+  :about  "The same change with `:effect-only :skip`: what the changed code can reach only by effect is left out, and the frontier says how much."
+  :edits  [["src/main/tally/log.clj" "(println \"INFO\" msg kvs)" "(println \"[info]\" msg kvs)"]]
+  :opts   {:effect-only :skip}
+  :expect {:count    2
+           :named    {tally.resolvers/invoice-totals {} tally.notify/extend-type<nil> {}}
+           :frontier ["were left out by :effect-only :skip"]}}
+
+ {:name   "helper-of-one-output"
+  :about  "The formatter changes. The resolver uses it for one of its four outputs."
+  :edits  [["src/main/tally/money.clj" "(str currency \" \" (round2 amount))" "(str (round2 amount) \" \" currency)"]]
+  :expect {:changed  #{tally.money/fmt}
+           :named    {tally.resolvers/invoice-totals {:stale-via #{tally.money/fmt} :hop 1}
+                      tally.ui.invoice/InvoiceTotals {:via #{:invoice/display-total} :dependence :value}
+                      tally.ui.invoice/InvoiceStatus {:via #{:invoice/overdue?} :dependence :effect}
+                      tally.payment/balance          {:dependence :effect}}
+           :keywords {:invoice/display-total {:dependence :value}
+                      :invoice/total         {:dependence :effect}
+                      :invoice/overdue?      {:dependence :effect}}}}
+
+ {:name   "one-key-of-a-resolver"
+  :about  "One entry of a resolver's result map is edited."
+  :edits  [["src/main/tally/resolvers.clj" "(boolean (invoice/overdue? invoice (java.util.Date.)))" "(true? (invoice/overdue? invoice (java.util.Date.)))"]]
+  :expect {:changed  #{tally.resolvers/invoice-totals}
+           :named    {tally.ui.invoice/InvoiceStatus {:via #{:invoice/overdue?} :dependence :value :hop 1}
+                      tally.ui.invoice/InvoiceTotals {:dependence :effect}}
+           :keywords {:invoice/overdue? {:dependence :value}
+                      :invoice/balance  {:dependence :effect}}}}
+
+ {:name   "pure-reader"
+  :about  "A read-only report row changes. It is on no write path: its callers are stale, and that is all."
+  :edits  [["src/main/tally/report.clj" ":due      (:invoice/due-date invoice)" ":due      (str (:invoice/due-date invoice))"]]
+  :expect {:changed #{tally.report/aging-row}
+           :count   1
+           :named   {tally.report/aging-report {:stale-via #{tally.report/aging-row} :hop 1}}}}
+
+ ;; ---------------------------------------------------------------------------
+ ;; calls that are not written as calls
+ ;; ---------------------------------------------------------------------------
+ {:name   "method-in-another-ns"
+  :about  "A discount rule is a `defmethod` in a different namespace from its multimethod. Nothing calls it by name."
+  :edits  [["src/main/tally/pricing/tiers.clj" "(* subtotal 0.10M)" "(* subtotal 0.12M)"]]
+  :expect {:changed #{tally.pricing.tiers/defmethod<pricing.discount><tier.gold>}
+           :named   {tally.pricing/discount         {:stale-via #{tally.pricing.tiers/defmethod<pricing.discount><tier.gold>} :hop 1}
+                     tally.pricing/discounted       {:stale-via #{tally.pricing/discount} :hop 2}
+                     tally.invoice/compute-totals   {:hop 3}
+                     tally.payment/balance          {:via #{:invoice/total}}
+                     tally.ui.invoice/InvoiceTotals {:via #{:invoice/total}}}}}
+
+ {:name   "method-added"
+  :about  "A new tier gets a discount rule: a new dispatch target for every caller of the multimethod."
+  :edits  [["src/main/tally/pricing/tiers.clj" "(defmethod pricing/discount :tier/staff"
+            "(defmethod pricing/discount :tier/partner\n  [_customer subtotal]\n  (* subtotal 0.05M))\n\n(defmethod pricing/discount :tier/staff"]]
+  :expect {:changed #{tally.pricing.tiers/defmethod<pricing.discount><tier.partner>}
+           :named   {tally.pricing/discount       {:hop 1}
+                     tally.invoice/compute-totals {:hop 3}
+                     tally.payment/balance        {:via #{:invoice/total}}}}}
+
+ {:name   "record-method"
+  :about  "The email notifier's implementation of the protocol method changes."
+  :edits  [["src/main/tally/notify.clj" ":invoice (str (:notice/invoice notice))" ":invoice-id (str (:notice/invoice notice))"]]
+  :expect {:changed #{tally.notify/EmailNotifier}
+           :named   {tally.notify/send!             {:stale-via #{tally.notify/EmailNotifier} :hop 1}
+                     tally.notify/overdue-reminder! {:stale-via #{tally.notify/send!} :hop 2}
+                     tally.events.handlers/events.on!<invoice.paid><2> {:stale-via #{tally.notify/send!} :hop 2}
+                     tally.events/emit!             {:stale-via #{tally.events.handlers/events.on!<invoice.paid><2>}}
+                     tally.payment/record!          {:stale-via #{tally.events/emit!}}}}}
+
+ {:name   "extend-type"
+  :about  "The no-op notifier (`extend-type nil`) changes: a form that defines no var."
+  :edits  [["src/main/tally/notify.clj" "(log/info! \"notice dropped\" (:notice/kind notice))" "(log/debug! \"notice dropped\" (:notice/kind notice))"]]
+  :expect {:changed #{tally.notify/extend-type<nil>}
+           :named   {tally.notify/send!             {:stale-via #{tally.notify/extend-type<nil>} :hop 1}
+                     tally.notify/overdue-reminder! {:stale-via #{tally.notify/send!}}}}}
+
+ {:name   "registered-handler"
+  :about  "A handler registered with the event bus when its namespace loads — another form that defines no var — changes what it writes."
+  :edits  [["src/main/tally/events/handlers.clj" ":invoice/paid-at (java.util.Date.)" ":invoice/paid-at (java.time.Instant/now)"]]
+  :expect {:changed  #{tally.events.handlers/events.on!<invoice.paid>}
+           :named    {tally.ui.invoice/InvoiceStatus {:via #{:invoice/paid-at} :dependence :value}
+                      ;; `:dispatch-edges {tally.events/on! tally.events/emit!}` in .blast-radius.edn
+                      tally.events/emit!             {:stale-via #{tally.events.handlers/events.on!<invoice.paid>} :hop 1}
+                      tally.payment/record!          {:stale-via #{tally.events/emit!}}}
+           :keywords {:invoice/paid-at {:delta :retained :dependence :value}}}}
+
+ ;; ---------------------------------------------------------------------------
+ ;; state
+ ;; ---------------------------------------------------------------------------
+ {:name   "shared-atom"
+  :about  "The function that refreshes the exchange-rate atom changes what it stores. The reader of the atom shares no call path and no keyword with it."
+  :edits  [["src/main/tally/rates.clj" "(reset! rates (edn/read-string body))" "(reset! rates (update-keys (edn/read-string body) str))"]]
+  :expect {:changed   #{tally.rates/refresh!}
+           :named     {tally.rates/rate-for {:via #{:state.tally.rates/rates} :dependence :value :hop 1}
+                       tally.system/start!  {:stale-via #{tally.rates/refresh!}}
+                       ;; `start!` also resets the connection atom, with nothing that changed
+                       tally.db/conn        {:via #{:state.tally.db/conn-ref} :dependence :effect}}
+           :not-named [tally.money/convert tally.payment/record!]
+           :frontier  ["bounded closure"]}
+  :gap    "`money/convert` calls `rate-for` and `payment/record!` stores what it returns. The callers of a reader reached through data are not followed by default (the bounded closure on the frontier). See `shared-atom-reader-callers`."}
+
+ {:name   "shared-atom-reader-callers"
+  :about  "The same change with the opt-in rule that follows the callers of a reader."
+  :edits  [["src/main/tally/rates.clj" "(reset! rates (edn/read-string body))" "(reset! rates (update-keys (edn/read-string body) str))"]]
+  :opts   {:extra-rules #{:reader-callers}}
+  :expect {:named {tally.money/convert      {:stale-via #{tally.rates/rate-for}}
+                   tally.payment/record!    {:stale-via #{tally.money/convert}}
+                   tally.payment/paid-total {:via #{:payment/amount}}}}}
+
+ {:name   "dynamic-var"
+  :about  "The function that binds the tenant for a request changes which keys it keeps."
+  :edits  [["src/main/tally/tenant.clj" "(select-keys tenant [:tenant/id :tenant/name])" "(select-keys tenant [:tenant/id])"]]
+  :expect {:changed   #{tally.tenant/with-tenant}
+           :named     {tally.tenant/tenant-id {:via #{:state.tally.tenant/*tenant*} :dependence :value :hop 1}}
+           :keywords  {:tenant/name {:delta :disappeared}}
+           :not-named [tally.tenant/scoped tally.invoice/create!]}
+  :gap    "`tenant/scoped` calls the reader `tenant-id`, and `invoice/create!` stores what it returns. Same bounded closure as `shared-atom`. See `dynamic-var-reader-callers`."}
+
+ {:name   "dynamic-var-reader-callers"
+  :about  "The same change with the opt-in rule that follows the callers of a reader."
+  :edits  [["src/main/tally/tenant.clj" "(select-keys tenant [:tenant/id :tenant/name])" "(select-keys tenant [:tenant/id])"]]
+  :opts   {:extra-rules #{:reader-callers}}
+  :expect {:named {tally.tenant/scoped   {:stale-via #{tally.tenant/tenant-id}}
+                   tally.invoice/create! {:stale-via #{tally.tenant/scoped}}}}}
+
+ ;; ---------------------------------------------------------------------------
+ ;; declarations and the wire
+ ;; ---------------------------------------------------------------------------
+ {:name   "spec"
+  :about  "The spec of an attribute changes. A spec is registered under the keyword; nothing refers to it any other way."
+  :edits  [["src/main/tally/specs.clj" "(s/def :payment/amount pos?)" "(s/def :payment/amount (s/and decimal? pos?))"]]
+  :expect {:changed #{tally.specs/s.def<payment.amount>}
+           :named   {tally.payment/paid-total   {:via #{:payment/amount}}
+                     tally.resolvers/pay-invoice {:via #{:payment/amount}}}}}
+
+ {:name   "rad-attribute"
+  :about  "A RAD attribute declaration changes its allowed values."
+  :edits  [["src/main/tally/attributes.cljc" "#{:tier/standard :tier/gold :tier/staff}" "#{:tier/standard :tier/gold :tier/staff :tier/partner}"]]
+  :expect {:changed  #{tally.attributes/customer-tier}
+           :keywords {:tier/partner {:delta :appeared}}
+           :named    {tally.pricing/discount {:via #{:customer/tier}}
+                      tally.pricing.tiers/defmethod<pricing.discount><tier.gold> {:via #{:tier/gold}}}}}
+
+ {:name   "pull-pattern"
+  :about  "An attribute is added to the pull pattern invoices are fetched with. A pattern asks for attributes; it supplies none."
+  :edits  [["src/main/tally/invoice.clj" ":invoice/total :invoice/due-date" ":invoice/total :invoice/due-date :invoice/paid-at"]]
+  :expect {:changed #{tally.invoice/summary-pattern}
+           :named   {tally.invoice/fetch            {:stale-via #{tally.invoice/summary-pattern} :hop 1}
+                     tally.resolvers/invoice-totals {:stale-via #{tally.invoice/fetch} :hop 2}
+                     tally.report/aging-report      {:stale-via #{tally.invoice/fetch}}}}}
+
+ {:name   "client-params"
+  :about  "The client changes what it sends with a mutation."
+  :edits  [["src/main/tally/ui/invoice.cljs" ":payment/amount   amount" ":payment/amount   (js/parseFloat amount)"]]
+  :expect {:changed   #{tally.ui.invoice/pay!}
+           :count     0
+           :not-named [tally.resolvers/pay-invoice]
+           :frontier  ["client->server params" "pure-reader prune"]}
+  :gap    "The server mutation `resolvers/pay-invoice` receives these params and `payment/record!` stores the amount. What a client sends is not supply by default. See `client-params-wire-writes`."}
+
+ {:name   "client-params-wire-writes"
+  :about  "The same change with the opt-in rule that treats what a client sends as supply."
+  :edits  [["src/main/tally/ui/invoice.cljs" ":payment/amount   amount" ":payment/amount   (js/parseFloat amount)"]]
+  :opts   {:extra-rules #{:wire-writes}}
+  :expect {:named {tally.resolvers/pay-invoice {:via #{:payment/amount} :dependence :value}
+                   tally.payment/paid-total    {:via #{:payment/amount}}}}}
+
+ ;; ---------------------------------------------------------------------------
+ ;; what stays unnamed, and says so
+ ;; ---------------------------------------------------------------------------
+ {:name   "dynamic-keyword"
+  :about  "The writer of the invoice number changes. The CSV export reads that attribute through a keyword built at run time."
+  :edits  [["src/main/tally/invoice.clj" ":invoice/number   number" ":invoice/number   (str \"INV-\" number)"]]
+  :expect {:changed   #{tally.invoice/create!}
+           :named     {tally.report/aging-row      {:via #{:invoice/number} :dependence :value}
+                       ;; defined inside a `when-not`: read by the keyword-index backstop
+                       tally.legacy/legacy-number  {:via #{:invoice/number}}}
+           :keywords  {:invoice/number {:dependence :value}}
+           :not-named [tally.export/export!]
+           :frontier  ["dynamic keywords: 1 runtime" "unread source: 1 var(s)"]}
+  :gap    "`export/export!` reads `(keyword \"invoice\" field-name)`. A keyword built at run time cannot be connected statically; the frontier counts the sites."}
+
+ {:name   "ns-form"
+  :about  "A namespace adds a require — of the namespace whose loading registers the event handlers."
+  :edits  [["src/main/tally/system.clj" "[tally.rates :as rates]" "[tally.events.handlers]\n   [tally.rates :as rates]"]]
+  :expect {:changed  #{tally.system/ns}
+           :count    0
+           :frontier ["ns form changed in 1 namespace(s) (tally.system)"]}
+  :gap    "Loading `tally.events.handlers` registers two handlers that `events/emit!` now dispatches to. What a changed `:require` loads is not followed; the frontier says which ns forms changed."}
+
+ {:name   "comment-only"
+  :about  "A comment is added inside a function. Nothing changed."
+  :edits  [["src/main/tally/money.clj" "(* (:line/qty line) (:line/unit-price line))" ";; quantity times price\n  (* (:line/qty line) (:line/unit-price line))"]]
+  :expect {:changed #{} :count 0}}]

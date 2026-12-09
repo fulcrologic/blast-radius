@@ -83,7 +83,8 @@ can be compared by the recall it buys and the radius it costs.
  :dispatch-edges     {re-frame.core/reg-event-fx re-frame.core/dispatch} ; registrar -> dispatcher
  :state-mutators     ["update-cache!"]                            ; fns that mutate their 1st arg
  :definition-forms   #{myapp.schema/defattr-spec}                 ; (head :some/key …) defines the key
- :function-macros    ["defhandler"]}                              ; macros shaped like defn
+ :function-macros    ["defhandler"]                               ; macros shaped like defn
+ :void-fns           #{myapp.log/audit!}}                         ; called for effect: returns nothing
 ;; :sinks-file optional — defaults to the bundled Datomic/JDBC/HTTP/queue registry.
 ```
 
@@ -94,7 +95,7 @@ Beyond calls and keywords, the radius follows the couplings plain Clojure create
 effect: a `defmethod` / `extend-type` / top-level registration is a unit of change the
 dispatching function calls; an atom or dynamic var couples the code that mutates it to the
 code that reads it; a function that computes a value and hands it to a writer supplies what
-that writer persists.
+that writer persists, and so does a pure function that builds the map its caller stores.
 
 ## How it runs
 
@@ -121,7 +122,8 @@ orders the set; it never removes). Every coupling carries **why it was named**, 
 or LLM can adjudicate it without re-deriving the graph:
 
 - `:via-keywords` — the connecting keyword(s); top-level `:keywords` says who perturbed each
-  one and whether this change made that production **appear**, **disappear**, or only edited it.
+  one and whether this change made that production **appear**, **disappear**, or only edited it
+  (and `:built-for` the writer(s), when a stale builder's caller hands it to them).
 - `:stale-via` — for a call-coupled target, the changed/stale callee(s) it depends on.
 - `:hop` — derivation depth (1 = directly coupled to a change). Adjudicate hop 1 first; a
   hop-2 coupling only matters if the hop-1 node it came through is really affected.
@@ -143,6 +145,15 @@ clojure -M -m blast-radius.cli main..HEAD --repo-root /path/to/app
 The `blast-radius` launcher runs the engine jar of the release it pins; to use it with a local
 checkout set `BLAST_RADIUS_HOME` (and clear `~/.cache/blast-radius/<version>` once).
 
+[`demo/`](demo/README.md) is a made-up invoicing app with one coupling of every kind the tool
+follows, and a scenario per edit that says what the radius must name:
+
+```bash
+clojure -M:demo                    # every scenario, one line each
+clojure -M:demo tx-data-builder    # one scenario: the edit, the radius, the checks
+clojure -M:demo --sandbox /tmp/t   # leave the git repository behind to try your own edits
+```
+
 The end-to-end scenarios (`src/test/blast_radius/scenarios_test.clj`) build a small fixture app
 in a throwaway git repo, commit one change at a time, and assert which vars the real pipeline
 names and through which keyword — the recall benchmark of design §15.10. To measure a change
@@ -152,6 +163,7 @@ on a real codebase instead, run `blast-radius evaluate` there before and after (
 
 - [design.md](design.md) — the full model and rationale (the source of truth for intent).
 - [docs/USAGE.md](docs/USAGE.md) — install, flags, config, performance.
+- [demo/README.md](demo/README.md) — the demo app: what each file couples, what each scenario shows.
 - [formal-model.md](formal-model.md) — the soundness/minimality model.
 
 ## Status

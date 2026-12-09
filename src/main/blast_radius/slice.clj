@@ -170,6 +170,11 @@
 
 (def ^:private pair-heads #{"assoc" "assoc!" "hash-map" "array-map"})
 
+(def ^:private void-heads
+  "Core calls made for their effect, whose value is nothing: what is handed to them goes no
+   further in the form."
+  #{"println" "print" "prn" "pr" "printf" "tap>"})
+
 (def ^:private mutable-constructors
   #{"atom" "volatile!" "transient" "ref" "agent" "promise" "object-array" "make-array" "new"})
 
@@ -256,7 +261,7 @@
   "Propagates taint from `origins` (`[[node-id state] …]`, state `:opaque`|`:contained`) to a
    fixpoint, starting with `init-keys` already marked. Returns
    `{:keys #{kw} :return state|nil :calls #{symbol}}`."
-  [{:keys [nodes refs]} origins init-keys fn-macros sink-names]
+  [{:keys [nodes refs]} origins init-keys fn-macros sink-names void-calls]
   (let [acc      (volatile! {:keys (set init-keys) :return nil :calls #{}})
         mutable  (mutable-locals nodes)
         inits    (local-inits nodes)
@@ -306,7 +311,9 @@
         ;; an unknown call: its arguments mix, the functions it is handed may receive the taint
         mix!     (fn [p c]
                    (under! p)
-                   (call! (:val (kid p 0)))
+                   ;; the callee is handed the taint — unless the taint IS the callee (a stale
+                   ;; function's result comes back from it; nothing perturbed goes in)
+                   (when (pos? (:idx c)) (call! (:val (kid p 0))))
                    (doseq [s (map nodes (:kids p))
                            :when (and (not= (:id s) (:id c)) (pos? (:idx s)))]
                      (case (:kind s)
@@ -354,9 +361,24 @@
                                 :else    (when (nil? (:parent p)) (ret! :opaque)))
               ;; a top-level form of a shape we do not know: a plain call or an unknown defining
               ;; macro mixes its arguments; either way everything reaches its value
-              (nil? (:parent p)) (do (when-not (or (#{"def" "defonce"} hn) (method-holders hn)) (mix! p c))
+              ;; (`(reg! :evt/paid (fn …))`: the key it is registered under and the registrar
+              ;; get the taint; the keys written elsewhere inside the form do not)
+              (nil? (:parent p)) (do (when-not (or (#{"def" "defonce"} hn) (method-holders hn))
+                                       (doseq [s (map nodes (:kids p))
+                                               :when (and (pos? (:idx s)) (not= (:id s) (:id c)))]
+                                         (case (:kind s)
+                                           :kw  (mark! (:val s))
+                                           :sym (call! (:val s))
+                                           nil))
+                                       (when (pos? i) (call! (:val (kid p 0)))))
                                      (ret! :opaque))
               (= "quote" hn)  (push! (:id p) state)
+              ;; a call made for its effect (printing, logging): nothing comes back from it
+              (let [h (kid p 0)]
+                (and (= :sym (:kind h))
+                     (or (and (void-heads hn) (nil? (namespace (:val h))))
+                         (contains? void-calls (str (:val h))))))
+              nil
               (let-head? hn)  (when (>= i 2)
                                 (when-not (no-value-heads hn) (body! p c state)))
               (do-heads hn)   (body! p c state)
@@ -408,6 +430,9 @@
                             (if (= :kw (:kind pat))
                               (when (#{:when :while} (:val pat)) (control! g))
                               (do (taint-pattern! pat state)
+                                  ;; a rebound var is handed the value, like a mutated atom
+                                  (when (and (dynamic-binding-heads hn) (= :sym (:kind pat)))
+                                    (call! (:val pat)))
                                   (when (or (conditional-let-heads hn) (dynamic-binding-heads hn))
                                     (control! g))))))
                         ;; a parameter vector binds; nothing flows out of it
@@ -505,9 +530,12 @@
 
    `opts`: `:function-macros` — names of the defining forms with a `defn` shape (default
    `default-function-macros`); `:sink-names` — names of the write sinks (`transact`, …), which
-   store their arguments as given instead of mixing them."
+   store their arguments as given instead of mixing them; `:void-calls` — the symbols, AS
+   WRITTEN in this form (`\"log/info\"`), of functions called only for their effect: what they
+   are handed goes no further, and a reference to one carries nothing (the core printing
+   functions are built in)."
   ([index origins] (dependence index origins nil))
-  ([{:keys [nodes refs] :as index} {:keys [symbols keywords params?] ids :nodes} {:keys [function-macros sink-names]}]
+  ([{:keys [nodes refs] :as index} {:keys [symbols keywords params?] ids :nodes} {:keys [function-macros sink-names void-calls]}]
    (let [fn-macros (or function-macros default-function-macros)
          kw-orig   (when (seq keywords) (keyword-origins nodes (set keywords)))
          params    (when params? (param-names nodes fn-macros))
@@ -531,4 +559,4 @@
                         (or (not params?) (seq params)))]
      (if-not located?
        {:found? false :keys #{} :return nil :calls #{}}
-       (assoc (flow index starts inside fn-macros (or sink-names #{})) :found? true)))))
+       (assoc (flow index starts inside fn-macros (or sink-names #{}) (or void-calls #{})) :found? true)))))

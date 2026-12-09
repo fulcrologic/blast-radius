@@ -65,11 +65,12 @@ count + recall frontier. Repo defaults to the current directory.
 - `--cache-dir DIR` — analysis cache location (default `<repo>/.blast-radius`).
 - `--kondo-bin PATH` — clj-kondo binary (default `clj-kondo`).
 - `--cached-analysis PATH` — use a prebuilt analysis EDN (skip per-ref analysis).
-- `--extra-rules reader-callers,wire-writes,reader-pass-down` — turn on opt-in rules (see below).
+- `--extra-rules reader-callers,wire-writes,reader-pass-down,declared-body-reads` — turn on
+  opt-in rules (see below).
 - `--effect-only name|skip` — keep (default) or leave out couplings the dependence slice finds
   effect-only.
-- `--pass-down-depth N` — call hops rule `:pass-down-supply` looks ahead for a writer
-  (default 2; 0 turns it off).
+- `--pass-down-depth N` — call hops rules `:pass-down-supply` / `:builder-supply` look for a writer
+  (default 2; 0 turns them off).
 - `--slicing false` — skip the dependence slice (no `:dependence` labels).
 
 ## Project config — `.blast-radius.edn`
@@ -100,11 +101,13 @@ macro is a silent recall hole):
                                                             ; (beyond swap!/reset!/alter-var-root/…)
  :definition-forms   #{myapp.schema/defkey}                 ; (head :some/key …) DEFINES that key
                                                             ; (built in: clojure.spec.alpha/def)
- :function-macros    ["defhandler"]}                        ; macros shaped like defn — the slice then
+ :function-macros    ["defhandler"]                         ; macros shaped like defn — the slice then
                                                             ; knows their last body form is the value
+ :void-fns           #{myapp.log/audit!}}                   ; fns/macros called only for their effect
+                                                            ; (built in: printing, tools.logging, timbre)
 ```
 
-What these four teach it:
+What these five teach it:
 
 - **`:dispatch-edges`** — multimethods and protocols are followed automatically (a multimethod
   "calls" each `defmethod`, a protocol fn each implementation). A project's own registry is
@@ -117,6 +120,9 @@ What these four teach it:
   key does not name the spec.
 - **`:function-macros`** — without it, a top-level form the slicer does not recognize is opaque
   (everything in it counts as flowing into its value), which is safe and less precise.
+- **`:void-fns`** — a call made for its effect returns nothing, so a log or metrics line in
+  tail position is not taken for a returned value. Without it such a function's callers are
+  labeled `:value` where `:effect` would do; nothing is lost either way.
 
 A facade whose fn names differ from the library's goes in your own `:sinks-file` instead. Sink
 entries take `:io`, `:source?`, `:pattern-arg` (the 0-based position of a pull/query pattern —
@@ -127,9 +133,11 @@ Three further keys are for ablation/calibration:
 ```clojure
 {:fixes #{:f1 :f2 :f3 :f4 :f5 :f6}                               ; false-edge eliminations (all on)
  :rules #{:write-path-supply :stale-producers :old-side-supply   ; supply-side role rules (all on)
-          :state-supply :pass-down-supply}
- :extra-rules #{:reader-callers :wire-writes :reader-pass-down}  ; opt-in rules (all OFF by default)
- :pass-down-depth 2                                              ; hops :pass-down-supply looks ahead
+          :state-supply :pass-down-supply :builder-supply}
+ :extra-rules #{:reader-callers :wire-writes :reader-pass-down   ; opt-in rules (all OFF by default)
+                :declared-body-reads}
+ :pass-down-depth 2                                              ; hops :pass-down-supply and
+                                                                 ; :builder-supply look for a writer
  :slicing     true                                               ; the dependence slice (§33)
  :effect-only :name}                                             ; :skip leaves effect-only couplings out
 ```
@@ -147,6 +155,12 @@ The opt-in rules widen the named set and are off until calibrated on your tree (
   code that reads them.
 - `:reader-pass-down` — a reader named through a keyword that hands the value to a writer
   supplies that writer's keywords (by default only changed vars and their stale callers do).
+- `:declared-body-reads` — a resolver or mutation also reads what its *body* reads, not only
+  its declared input. Turn it on when your resolvers are hand-written and derive one attribute
+  from another they pull.
+
+`clojure -M:demo` in this repository shows each of these on a small app, off and on
+(`demo/README.md`).
 
 While either is off, the recall frontier says so.
 

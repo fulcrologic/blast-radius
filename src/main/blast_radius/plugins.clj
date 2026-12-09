@@ -181,8 +181,10 @@
    A mutation writes (its action persists), so `:io {:write? true}`."
   [form sym]
   (let [m         (config-map form)
-        params    (some-> (arg-vector form) first)
-        destructd (destructured-keys params)]
+        ;; Fulcro `[params]`, Pathom `[env params]`: the attributes any argument is taken apart by
+        destructd (into #{}
+                        (comp (mapcat destructured-keys) (filter qualified-keyword?))
+                        (arg-vector form))]
     {:sym     sym
      :inputs  (into destructd (pco-key m "input"))
      :outputs (eql->keywords (or (pco-key m "output") []))
@@ -222,6 +224,8 @@
   (mutation-profile form (:sym ctx)))
 (defmethod analyze-form 'com.wsscode.pathom.connect/defmutation [form ctx]
   (mutation-profile form (:sym ctx)))
+(defmethod analyze-form 'com.wsscode.pathom3.connect.operation/defmutation [form ctx]
+  (mutation-profile form (:sym ctx)))
 (defmethod analyze-form 'dataico.lib.pathom-wrappers/defmutation [form ctx]
   (mutation-profile form (:sym ctx)))
 
@@ -248,6 +252,7 @@
   "The built-in set of declarative macro FQ symbols recognised by `analyze-forms` when a
    project supplies no `:macro-set`. Projects extend it with `:macro-kinds`."
   '#{com.wsscode.pathom3.connect.operation/defresolver
+     com.wsscode.pathom3.connect.operation/defmutation
      com.wsscode.pathom.connect/defresolver
      com.wsscode.pathom.connect/defmutation
      com.fulcrologic.fulcro.mutations/defmutation

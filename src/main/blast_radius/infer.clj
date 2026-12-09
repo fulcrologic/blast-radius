@@ -92,15 +92,25 @@
    universally-called sink-facade (`…datomic.utils/pull`, `…api/q`) a 'writer' of ~3000
    keywords — the entire upstream cone's outputs — which then saturated the edge-(B)
    re-derivation cascade. Tier-1 mirrors `infer-reads` (§21.2) and bounds the write-set by
-   the var's own construction plus its immediate callers' constructed outputs.
+   the var's own construction plus its immediate callers' constructed outputs (their
+   shared-state keys excepted: those the caller writes itself).
 
    `call-graph` uses `:call-in` for direct callers. `io-profiles` is `{var-sym profile}` where
    each profile may carry `:outputs #{kw}`. Recall-first: this recovers only a LOWER BOUND on
    writes (fully-dynamic tx-data is on the recall frontier, §21.5)."
   [write-var call-graph io-profiles]
-  (let [suppliers (conj (cg/callers call-graph write-var) write-var)]
+  (let [suppliers (if (get-in io-profiles [write-var :state-only-writer?])
+                    ;; it mutates an atom / rebinds a var and calls no write sink: what its
+                    ;; callers construct is not what it writes
+                    #{write-var}
+                    (conj (cg/callers call-graph write-var) write-var))]
     (into #{}
-          (mapcat (fn [v] (get-in io-profiles [v :outputs])))
+          (mapcat (fn [v]
+                    (let [p (get io-profiles v)]
+                      ;; a caller's SHARED-STATE key (`:state-writes`, §32.2) is written by
+                      ;; the caller's own `reset!`/`swap!`: it is not handed to this writer.
+                      (cond->> (:outputs p)
+                        (not= v write-var) (remove (set (:state-writes p)))))))
           suppliers)))
 
 ;;; ============================================================================

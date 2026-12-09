@@ -530,4 +530,7 @@ are the `:rules` / `:fixes` switches that ablate each line.
 | `calls` (¬A3: dynamic dispatch) | synthetic call edges multimethod → method, protocol fn → implementation, configured dispatcher → registration (`forms/dispatch-edges`) | conforms for these three forms; other runtime dispatch stays on `F` |
 | `SRC(v,K)` through shared state | `K = :state.<ns>/<var>` written by mutators, read by referencers (rule `:state-supply`, design §32.2) | conforms — previously no edge |
 | `SRC(v,K)` when `v` passes the value to the writer | rule `:pass-down-supply` (design §32.3): writers within `:pass-down-depth` hops | over-approximates (nearness, not flow); the slice labels it. For data-reached `v` only under opt-in `:reader-pass-down` — **bounded by default** |
+| `SRC(v,K)` when `v` builds `K` for a caller that writes | rule `:builder-supply` (design §32.3a): a caller within `:pass-down-depth` hops up that reaches a direct writer within as many hops down | over-approximates (nearness, not flow); the slice labels it — previously a pure tx-data builder was pruned as a pure reader |
+| `reads(v,K)` for a key destructured in the argument vector | consumed like a body read (design §32.5) | conforms — previously not a reader |
+| `reads(v,K)` in the body of a declaration | declared input only (§29); body reads under opt-in `:declared-body-reads` | **bounded by default** |
 | reader join for unreadable source | keyword-index backstop for `:unparsed?` vars only (design §32.4) | conforms; counted on `F` |

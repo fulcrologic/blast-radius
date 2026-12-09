@@ -1347,6 +1347,12 @@ measured on a large tree (§31.5 is the instrument for that):
   mutation is a writer of those keywords and the server code reading them is named. While off,
   the frontier says how many wire sinks are registered but ignored. This depends on §31.1: the
   same client vars are full of `:query` keywords that must not become supply.
+- `:declared-body-reads` — a declaration also consumes what its **body** reads. §29 makes a
+  resolver consume its declared input only, which is right for generated and thin resolvers
+  and wrong for a hand-written one that pulls `:invoice/total` and derives `:invoice/balance`
+  from it: a change to the writer of the total then never reaches the consumers of the
+  balance. With the rule on, the keywords the body reads or destructures are consumed too,
+  and the resolver, being a producer, re-derives its declared outputs.
 
 ### 31.3 Verdict-gated review planning (`blast-radius review`)
 
@@ -1382,7 +1388,7 @@ remains the exact answer (it also marks pull patterns handed to the facade as re
 
 Later additions follow the same principle — the mechanism is general, the project's own names
 are configuration: `:dispatch-edges`, `:state-mutators`, `:definition-forms` (§32),
-`:function-macros`, `:pass-down-depth`, `:effect-only`, `:slicing` (§33).
+`:function-macros`, `:void-fns`, `:pass-down-depth`, `:effect-only`, `:slicing` (§33).
 
 ### 31.5 Co-change recall from history (`blast-radius evaluate`)
 
@@ -1472,6 +1478,9 @@ call hops (default 2, `def` registries not walked):
 
 - the keywords such a writer **constructs** — the var computes the value, the writer names the
   attribute; and
+- the keywords a callee **between** it and such a writer constructs — `handler ->
+  record-payment! -> audited-transact!`: the handler computes the value, the function in the
+  middle names the attribute, the writer stores what it is given; and
 - for a stale caller, the keywords it constructs **itself** — it names the attribute and hands
   the map to a writer that stores whatever it is given. This is the unregistered-facade case:
   §31.4's `:sink-ns-aliases` is no longer the only way to see through a project wrapper.
@@ -1484,6 +1493,32 @@ recorded in `:changes[].supply :passed-down {K #{writer}}`.
 
 This rule over-names on purpose: it asks only whether a writer is *near*. Whether the changed
 value actually arrives there is §33's question.
+
+### 32.3a The builder whose caller writes (rule `:builder-supply`)
+
+The mirror image, and the commonest shape of all:
+
+```clojure
+(defn totals [invoice] {:invoice/total …})                     ; pure; names the attribute
+(defn recalculate! [conn inv] (store! conn (totals inv)))      ; constructs nothing
+(defn store! [conn m] (d/transact conn [m]))                   ; writes what it is given
+```
+
+`totals` reaches no writer, declares nothing, and its caller is not a *direct* writer, so §10
+called it a pure reader for this change: editing it named `recalculate!` and no reader of
+`:invoice/total`. And when a helper of `totals` changed, `totals` was stale but supplied
+nothing, because a stale caller re-derives only if it is a producer.
+
+Under the rule a var **builds for** a writer when one of its callers within `:pass-down-depth`
+hops up reaches a direct writer within as many hops down (`blast/caller-writers`):
+
+- a changed var in that position is write-coupled — it supplies what it constructs, with the
+  old-side symmetry of any seed (`:appeared` / `:disappeared`);
+- a stale caller in that position supplies the keywords it constructs (F1 and F3 applied, as
+  for any re-derivation); the output's `:keywords` entry carries `:built-for #{writer}`.
+
+It is bounded the same way pass-down is — a neighbourhood of the call graph, not the caller
+closure — because "some transitive caller writes something" is true of nearly every function.
 
 ### 32.4 Keywords the reader resolves, comments, and unreadable source
 
@@ -1503,6 +1538,20 @@ value actually arrives there is §33's question.
   exist to remove. It is reconnected as a **backstop**: only for vars whose source the
   classifier could not read (a var defined inside another form, two forms on one row). Every
   keyword in such a var's rows is a read, none is supply, and the frontier counts them.
+
+### 32.5 Corrections the demo app exposed (§34)
+
+- A keyword destructured in the **argument vector** (`[{:invoice/keys [total]}]`) was an
+  `:input` and nothing else: the var was not a reader of it. Every `defsc` takes its props
+  apart this way, so a component was named through the keys it queried *but did not
+  destructure*. Destructured inputs are consumed like any other read.
+- Pathom 3's `pco/defmutation` is a built-in declaration. A mutation's inputs are the
+  attributes *any* of its arguments is destructured by (`[env params]`, not only `[params]`).
+- A var that only mutates state (`swap!` on an atom) was a writer, so §21.3 credited it with
+  everything its callers construct — an event bus's `on!` "wrote" every key its handlers
+  write. A state-only writer writes its state key; and a caller's state key is never inferred
+  into a callee.
+- Pathom's own configuration keys (`::pco/output`) are structural (F1).
 
 ## 33. The dependence slice — a changed value versus a mere effect
 
@@ -1551,6 +1600,17 @@ synthetic edge, a keyword consumed inside a data literal, an added var) the var 
 sliced**: everything it supplies counts as `:value`. A direct caller of a changed var is always
 `:value` — it runs the changed code itself.
 
+Three things are known *not* to flow. A call made for its effect returns nothing: the core
+printing functions, the level macros of `clojure.tools.logging` and timbre, and whatever
+`:void-fns` adds — so a log line in tail position is not a returned value, and a changed
+logging helper does not perturb what its callers return. A stale callee is where the
+perturbation comes *from*: its own call is not "handed" it, so a caller that merely calls
+something stale near a writer does not pass anything down. And a top-level registration
+`(bus/on! :evt/paid (fn …))` passes the perturbation to the key it registers under and to the
+registrar, not to every keyword written inside the handler. A shared-state key (§32.2) is
+value-perturbed when the perturbation is handed to the call that mutates, or the `binding`
+that rebinds, the state var.
+
 What it buys, on the probes that motivated it:
 
 | change | before | now |
@@ -1561,3 +1621,19 @@ What it buys, on the probes that motivated it:
 | a helper whose result a caller discards before writing a flag | reader of the flag not named | named (§32.3), `:effect` |
 
 `:slicing false` turns the pass off (no `:dependence` keys, no rank change).
+
+## 34. The demo app
+
+`demo/` holds a made-up invoicing app (`tally`, some twenty small namespaces) written to
+contain each kind of coupling this document discusses in the form it takes in ordinary code —
+a tx-data builder two calls from its writer, a `defmethod` in another namespace, a handler
+registered at load time, an atom, a dynamic var, a resolver that derives one attribute from
+another, a component that destructures its props, a keyword built at run time — and
+`demo/scenarios.edn`, one edit per scenario with what the radius must then say.
+
+`clojure -M:demo` copies the app into a throwaway git repository, commits each edit on its
+own branch and runs the real pipeline over `base..<scenario>`. Scenarios whose coupling is
+*not* named by default say so (`:gap`), assert it, and are paired with the opt-in rule that
+names it. `blast-radius.demo-test` holds every scenario to its expectation, so the demo is
+also the regression suite for behaviour that only shows up in a source base: §32.3a and §32.5
+were found by writing it.

@@ -109,12 +109,24 @@
             yet a change to it changes what `store!` persists under `:calc/result`. A changed
             var, and every caller stale by edge (A), supplies the keywords the direct
             writers it forward-reaches within `:pass-down-depth` call hops construct (default
-            2; `def` data registries are not walked through). A stale caller also supplies
+            2; `def` data registries are not walked through) — and the keywords a callee
+            BETWEEN it and such a writer constructs (`handler -> build-and-store! -> facade`:
+            the middle function names the attribute). A stale caller also supplies
             what it constructs ITSELF when such a writer is in reach — the map it builds and
             hands to a project facade over the database library. Recorded per changed var as
             `:supply :passed-down`. Whether the changed value really flows into the call is
-            the dependence pass's question (`:dependence :value|:effect`); here it is named."
-  #{:write-path-supply :stale-producers :old-side-supply :state-supply :pass-down-supply})
+            the dependence pass's question (`:dependence :value|:effect`); here it is named.
+     :builder-supply — A var supplies what it BUILDS for a caller that hands it to a writer.
+            `(defn totals [inv] {:invoice/total …})` is pure, and so is everything it calls;
+            `(defn recalculate! [conn inv] (store! conn (totals inv)))` constructs nothing, and
+            `store!` writes whatever map it is given. The attribute is named in one function
+            and written two calls away. A changed var, and every caller stale by edge (A),
+            supplies the keywords it constructs when one of its callers within
+            `:pass-down-depth` hops up reaches a direct writer within as many hops down
+            (`caller-writers`). A changed var is then on the supply side with all that entails
+            (`:appeared` / `:disappeared`); a stale caller's keys are recorded as `:built-for`."
+  #{:write-path-supply :stale-producers :old-side-supply :state-supply :pass-down-supply
+    :builder-supply})
 
 (def optional-rules
   "Role rules that are implemented but OFF by default, because their effect on named-set size
@@ -135,13 +147,23 @@
      :reader-pass-down — rule `:pass-down-supply` applied to DATA-reached readers too: a
             reader of a perturbed keyword that hands the value to a writer supplies that
             writer's keywords. Off by default for the same reason `:reader-callers` is: it
-            lets the cascade re-inject through every reader that sits near a writer."
-  #{:reader-callers :wire-writes :reader-pass-down})
+            lets the cascade re-inject through every reader that sits near a writer.
+     :declared-body-reads — a DECLARATION also consumes what its body reads. By default a
+            resolver / mutation consumes only its declared input (§29: the declaration is the
+            complete data-layer statement, which holds for generated and thin resolvers). A
+            hand-written resolver that pulls `:invoice/total` and derives `:invoice/balance`
+            from it is then not a reader of `:invoice/total`, and the consumers of
+            `:invoice/balance` are not reached from a change to the writer of the total. With
+            this rule the keywords its body reads (and destructures) are consumed too, and —
+            being a producer — it re-derives its declared outputs when one is perturbed.
+            Applied where the attribute graph is built (`blast-radius.cli`)."
+  #{:reader-callers :wire-writes :reader-pass-down :declared-body-reads})
 
 (defn structural-nondomain?
   "F1: true when keyword `k` belongs to a family that never mediates domain data coupling
    (§7 lever 1) — Datomic structural keys (`:db/*`, `:db.*`), Fulcro client-local UI state
-   (`:ui/*`, `:ui.*`), or a clj-kondo synthetic/alias keyword (namespace contains `?`, e.g.
+   (`:ui/*`, `:ui.*`), Pathom's own configuration keys (`:com.wsscode.pathom*/…`), or a
+   clj-kondo synthetic/alias keyword (namespace contains `?`, e.g.
    `:??_uism_??/asm-id`). Only the NAMESPACE is tested for `?`, so domain predicate attrs like
    `:payroll-employee/normal-salary?` (real namespace, name ends in `?`) are NOT excluded."
   [k]
@@ -150,6 +172,8 @@
      (and ns
           (or (= ns "db") (str/starts-with? ns "db.")
               (= ns "ui") (str/starts-with? ns "ui.")
+              ;; `::pco/output`, `::pc/input` …: the config keys of a declaration
+              (str/starts-with? ns "com.wsscode.pathom")
               (str/includes? ns "?"))))))
 
 (defn low-signal-supply?
@@ -199,15 +223,19 @@
      * forward-reaches a write sink (`:write-path?` — data flows DOWN through its callees), or
      * is itself a `producer?`, or
      * has an edge-(A) stale caller that is a `producer?` (data flows UP through its return
-       value into a caller that persists/declares it — the tx-data builder / resolver helper).
+       value into a caller that persists/declares it — the tx-data builder / resolver helper), or
+     * `hands-up?` — a nearby caller hands values to a writer (rule `:builder-supply`,
+       `caller-writers`): the builder whose caller does not write itself.
 
    `stale-profiles` are the io-profiles of the seed's transitive (edge-A) callers. A seed that
    is none of these is a PURE READER for this change: it keeps edge (A) but has NO data blast
    (the §10 prune / §27.4 pattern-var case)."
-  [io-profile stale-profiles]
-  (boolean (or (:write-path? io-profile)
-               (producer? io-profile)
-               (some producer? stale-profiles))))
+  ([io-profile stale-profiles] (write-coupled? io-profile stale-profiles false))
+  ([io-profile stale-profiles hands-up?]
+   (boolean (or (:write-path? io-profile)
+                (producer? io-profile)
+                hands-up?
+                (some producer? stale-profiles)))))
 
 (defn consumers-of
   "Returns the set of var-syms that READ keyword `k` according to the `attribute-graph`
@@ -242,13 +270,53 @@
               (recur (into frontier (remove seen') callers) seen'))))
         seen))))
 
+(defn writers-near
+  "Returns `[[first-hop writer] …]`: the direct writers (`:writer?`) var `v` forward-reaches
+   over `call-graph`'s `:call-out` within `depth` hops, each with the direct callee of `v` the
+   path starts with. Vars in `gates` (`def` data registries) are neither writers nor walked
+   through: a value is passed to a function, not to data."
+  [call-graph io-profiles v depth gates]
+  (let [call-out (:call-out call-graph)
+        step     (fn [x] (remove #(or (= v %) (contains? gates %)) (get call-out x)))]
+    (for [hop (if (pos? depth) (step v) [])
+          w   (loop [frontier #{hop}, seen #{hop}, d 1]
+                (let [nxt (into #{} (comp (mapcat step) (remove seen)) frontier)]
+                  (if (or (>= d depth) (empty? nxt))
+                    seen
+                    (recur nxt (into seen nxt) (inc d)))))
+          :when (:writer? (get io-profiles w))]
+      [hop w])))
+
+(defn caller-writers
+  "Returns `{caller #{writer}}` — the callers of var `v` within `depth` hops up `call-graph`'s
+   `:call-in` that hand values to a direct writer within `depth` hops down (`writers-near`).
+   Rule `:builder-supply`: what `v` returns to such a caller may be what that writer stores.
+   Callers in `gates` are not walked through."
+  [call-graph io-profiles v depth gates]
+  (let [call-in (:call-in call-graph)
+        up      (fn [x] (remove #(= v %) (get call-in x)))
+        callers (loop [frontier #{v}, seen #{}, d 0]
+                  (let [nxt (into #{} (comp (remove #(and (not= v %) (contains? gates %)))
+                                            (mapcat up) (remove seen))
+                                  frontier)]
+                    (if (or (>= d depth) (empty? nxt))
+                      seen
+                      (recur nxt (into seen nxt) (inc d)))))]
+    (into {}
+          (keep (fn [c]
+                  (when-let [ws (seq (map second (writers-near call-graph io-profiles c depth gates)))]
+                    [c (set ws)])))
+          callers)))
+
 (defn pass-down-keys
-  "Returns `{kw {:writers #{var} :through #{callee}}}` — the keywords var `v` supplies by
-   PASSING VALUES DOWN (rule `:pass-down-supply`) to the direct writers (`:writer?`) it
-   forward-reaches over `call-graph`'s `:call-out` within `depth` hops:
+  "Returns `{kw {:writers #{var} :through #{callee} :builders #{var}}}` — the keywords var
+   `v` supplies by PASSING VALUES DOWN (rule `:pass-down-supply`) to the direct writers
+   (`:writer?`) it forward-reaches over `call-graph`'s `:call-out` within `depth` hops:
 
      * the keywords each such writer CONSTRUCTS in its own body (`outputs-of` its profile) —
-       `v` computes the value, the writer names the attribute; and
+       `v` computes the value, the writer names the attribute;
+     * the keywords a callee BETWEEN `v` and such a writer constructs (`:builders`) — `v`
+       hands the value to a function that names the attribute and has a writer store it; and
      * when `own?`, the keywords `v` constructs itself — `v` names the attribute and hands
        the map to a writer that stores whatever it is given (a project facade over the
        database library).
@@ -259,27 +327,37 @@
    with. Vars in `gates` (`def` data registries) are neither writers nor walked through: a
    value is passed to a function, not to data."
   [call-graph io-profiles v depth gates outputs-of own?]
-  (let [call-out (:call-out call-graph)
-        step     (fn [x] (remove #(or (= v %) (contains? gates %)) (get call-out x)))
-        add      (fn [acc k w hop]
+  (let [add      (fn [acc k w hop]
                    (-> acc
                        (update-in [k :writers] (fnil conj #{}) w)
                        (update-in [k :through] (fnil conj #{}) hop)))
-        ;; [[first-hop writer] …]
-        reached  (for [hop (if (pos? depth) (step v) [])
-                       w   (loop [frontier #{hop}, seen #{hop}, d 1]
-                             (let [nxt (into #{} (comp (mapcat step) (remove seen)) frontier)]
-                               (if (or (>= d depth) (empty? nxt))
-                                 seen
-                                 (recur nxt (into seen nxt) (inc d)))))
-                       :when (:writer? (get io-profiles w))]
-                   [hop w])
-        mine     (when own? (outputs-of (get io-profiles v)))]
-    (reduce (fn [acc [hop w]]
-              (as-> acc acc
-                (reduce #(add %1 %2 w hop) acc (outputs-of (get io-profiles w)))
-                (reduce #(add %1 %2 w hop) acc mine)))
-            {} reached)))
+        reached  (writers-near call-graph io-profiles v depth gates)
+        mine     (when own? (outputs-of (get io-profiles v)))
+        call-out (:call-out call-graph)
+        step     (fn [x] (remove #(or (= v %) (contains? gates %)) (get call-out x)))
+        ;; [[first-hop builder writers] …]: a callee `d` hops from `v` that still has a writer
+        ;; within the `depth - d` hops left
+        between  (for [hop   (distinct (map first reached))
+                       [x d] (loop [frontier #{hop}, seen {hop 1}, d 1]
+                               (let [nxt (into #{} (comp (mapcat step) (remove seen)) frontier)]
+                                 (if (or (>= (inc d) depth) (empty? nxt))
+                                   seen
+                                   (recur nxt (into seen (map (fn [x] [x (inc d)])) nxt) (inc d)))))
+                       :let  [ws (into #{} (map second)
+                                       (writers-near call-graph io-profiles x (- depth d) gates))]
+                       :when (seq ws)]
+                   [hop x ws])
+        acc      (reduce (fn [acc [hop w]]
+                           (as-> acc acc
+                             (reduce #(add %1 %2 w hop) acc (outputs-of (get io-profiles w)))
+                             (reduce #(add %1 %2 w hop) acc mine)))
+                         {} reached)]
+    (reduce (fn [acc [hop x ws]]
+              (reduce (fn [acc k]
+                        (-> (reduce #(add %1 k %2 hop) acc ws)
+                            (update-in [k :builders] (fnil conj #{}) x)))
+                      acc (outputs-of (get io-profiles x))))
+            acc between)))
 
 (defn- seed-supply
   "Returns the supply perturbation of one changed seed (§10 supply side, formal-model `ΔK`):
@@ -336,7 +414,8 @@
        :hop {var n} :stale-via {var #{callee}} :kw-producers {kw #{var}} :kw-hop {kw n}
        :origins {var #{seed}}
        :seed-supply {seed {:coupled? :supply :appeared :disappeared :retained :withheld}}
-       :passed-down {var {kw {:writers #{var} :through #{callee}}}}}`
+       :passed-down {var {kw {:writers #{var} :through #{callee}}}}
+       :built-for {var {kw {:writers #{var} :through #{caller}}}}}`
 
    where `:reached` is every affected var (excluding the seeds themselves unless re-reached from
    ANOTHER node), `:call-reached` is the subset reached by a CALL edge (so trust-listing a
@@ -371,7 +450,10 @@
    closure that is disclosed on the recall frontier — unless the optional rule
    `:reader-callers` is on; what that adds is returned as `:reader-callers`. Under rule
    `:pass-down-supply` a seed and every stale caller also supply the keywords of the writers
-   they hand values to (`pass-down-keys`), returned per var as `:passed-down`.
+   they hand values to (`pass-down-keys`), returned per var as `:passed-down`. Under rule
+   `:builder-supply` a seed whose nearby caller hands values to a writer is write-coupled, and
+   a stale caller in that position supplies what it constructs (`caller-writers`), returned
+   per var as `:built-for`.
 
    `opts`:
      * `:dictionary` (T1, for F3 class lookup), `:fixes` (subset of `default-fixes`),
@@ -380,7 +462,8 @@
      * `:gate-vars` (`#{sym}`, F5 — `def` data registries that don't propagate edge-A),
      * `:old-profiles` (`{seed profile}` at the OLD ref, each optionally `:coupled?`; `{}` for
        an added var; absent when unknown) — rule `:old-side-supply`,
-     * `:pass-down-depth` (call hops rule `:pass-down-supply` looks ahead; default 2).
+     * `:pass-down-depth` (call hops rules `:pass-down-supply` and `:builder-supply` look
+       ahead; default 2).
    F1/F2 narrow each var's produced set; F3 bars identity/ownership re-injection in the cascade;
    F4 drops declarative seeds from the call closure; F5 stops call-staleness at `def` registries."
   ([call-graph attribute-graph io-profiles seeds]
@@ -397,6 +480,8 @@
          rcall-rule? (contains? rules :reader-callers)
          pass-rule?  (and (contains? rules :pass-down-supply) (pos? pass-down-depth))
          rpass-rule? (and pass-rule? (contains? rules :reader-pass-down))
+         build-rule? (and (contains? rules :builder-supply) (pos? pass-down-depth))
+         side-rule?  (or pass-rule? build-rule?)
          ;; F4: declarative seeds couple via the DATA edge only — exclude them from edge-(A)
          ;; call-staleness (their var is referenced as data, e.g. registry membership, §29).
          call-seeds  (if (contains? fixes :f4) (set/difference seed-set (set declarative-seeds)) seed-set)
@@ -410,13 +495,19 @@
          ;; saturates the frontier.
          seed-fixes  (disj fixes :f2)
          produced    (fn [p] (f1 (produced-keywords p seed-fixes)))
+         ;; rule `:builder-supply`: the nearby callers of `v` that hand values to a writer
+         handed-up   (fn [v]
+                       (when build-rule?
+                         (caller-writers call-graph io-profiles v pass-down-depth gates)))
          coupled?    (fn [s]
                        (let [p (get io-profiles s)]
                          (if role-rule?
                            (write-coupled?
-                            p (when (contains? call-seeds s)
-                                (eduction (remove #{s}) (map io-profiles)
-                                          (gated-transitive-callers call-graph [s] gates))))
+                            p
+                            (when (contains? call-seeds s)
+                              (eduction (remove #{s}) (map io-profiles)
+                                        (gated-transitive-callers call-graph [s] gates)))
+                            (boolean (and (contains? call-seeds s) (seq (handed-up s)))))
                            (source? p))))
          seed-info   (into {}
                            (map (fn [s]
@@ -435,11 +526,22 @@
          ;; (a seed already supplies its constructed set) — what `v` constructs for them. F3
          ;; bars identity/ownership keys for non-seeds, as in `rederive`.
          pass-down   (fn [v]
-                       (let [seed? (contains? seed-set v)
-                             pd    (pass-down-keys call-graph io-profiles v pass-down-depth gates
-                                                   #(f1 (set (:outputs %))) (not seed?))
-                             ok    (if seed? (set (keys pd)) (low-signal (set (keys pd))))]
-                         (select-keys pd ok)))
+                       (when pass-rule?
+                         (let [seed? (contains? seed-set v)
+                               pd    (pass-down-keys call-graph io-profiles v pass-down-depth gates
+                                                     #(f1 (set (:outputs %))) (not seed?))
+                               ok    (if seed? (set (keys pd)) (low-signal (set (keys pd))))]
+                           (select-keys pd ok))))
+         ;; builder: what a stale caller constructs for a caller that hands it to a writer (a
+         ;; seed in that position is write-coupled and already supplies its constructed set).
+         built-for   (fn [v]
+                       (when-not (contains? seed-set v)
+                         (when-let [cw (seq (handed-up v))]
+                           (let [ws (into #{} (mapcat val) cw)
+                                 cs (into #{} (map key) cw)]
+                             (into {}
+                                   (map (fn [k] [k {:writers ws :through cs}]))
+                                   (low-signal (f1 (set (:outputs (get io-profiles v))))))))))
          min-hop     (fn [st v h] (update-in st [:hop v] (fnil min h) h))
          ;; `v` perturbs keywords `ks` at hop `h`: record the producer and reach every reader.
          perturb     (fn [q st v ks h]
@@ -469,10 +571,10 @@
      (loop [q  (-> clojure.lang.PersistentQueue/EMPTY
                    (into (map (fn [s] [:supply s 0])) seed-set)
                    (into (map (fn [s] [:call s 0])) call-seeds)
-                   (into (when pass-rule? (map (fn [s] [:pass s 0]) seed-set))))
+                   (into (when side-rule? (map (fn [s] [:pass s 0]) seed-set))))
             st {:hop (zipmap seed-set (repeat 0)) :call-done #{} :supply-done #{} :pass-done #{}
                 :call-reached #{} :reader-callers #{} :rcall-done #{}
-                :readers #{} :via {} :stale-via {} :passed-down {}
+                :readers #{} :via {} :stale-via {} :passed-down {} :built-for {}
                 :perturbed #{} :kw-producers {} :kw-hop {}}]
        (if-let [[kind v h] (peek q)]
          (case kind
@@ -499,7 +601,7 @@
                      q'      (into (pop q)
                                    (mapcat (fn [c] (cond-> [[kind c h']]
                                                      stale-rule? (conj [:supply c h'])
-                                                     pass-rule?  (conj [:pass c h']))))
+                                                     side-rule?  (conj [:pass c h']))))
                                    callers)]
                  (recur q' st'))))
            ;; Edge (B): a seed's supply perturbation / a reached producer's re-derivation
@@ -511,17 +613,20 @@
                    [q' st'] (perturb (pop q) (update st :supply-done conj v) v ks h)]
                (recur q' st')))
            ;; Rule `:pass-down-supply`: a seed / stale caller supplies what the writers it hands
-           ;; values to write.
+           ;; values to write. Rule `:builder-supply`: a stale caller supplies what it builds
+           ;; for a caller that hands it to a writer.
            :pass
            (if (contains? (:pass-done st) v)
              (recur (pop q) st)
              (let [pd       (pass-down v)
+                   bf       (built-for v)
                    st       (cond-> (update st :pass-done conj v)
-                              (seq pd) (assoc-in [:passed-down v] pd))
-                   [q' st'] (perturb (pop q) st v (keys pd) h)]
+                              (seq pd) (assoc-in [:passed-down v] pd)
+                              (seq bf) (assoc-in [:built-for v] bf))
+                   [q' st'] (perturb (pop q) st v (distinct (concat (keys pd) (keys bf))) h)]
                (recur q' st'))))
          (let [{:keys [call-reached reader-callers readers via stale-via perturbed kw-producers
-                       kw-hop hop passed-down]} st
+                       kw-hop hop passed-down built-for]} st
                ;; a seed whose ONLY witness is its own supply keyword(s) is not a downstream
                ;; candidate of itself.
                self-only? (fn [s] (and (not (contains? call-reached s))
@@ -548,7 +653,8 @@
             :kw-hop       kw-hop
             :origins      (seed-origins seed-set succ)
             :seed-supply  seed-info
-            :passed-down  passed-down}))))))
+            :passed-down  passed-down
+            :built-for    built-for}))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Dependence (§33) — which named couplings carry a changed VALUE, which only an EFFECT.
@@ -571,25 +677,37 @@
 
      * a changed var is value-affected; so is a reader of a value-perturbed keyword; so is a
        caller of a var whose return value is perturbed (it runs the changed code on its own
-       path, whatever it does with the result);
+       path, whatever it does with the result); so is every direct caller of a changed var,
+       even one that gets nothing back from it (a changed logging helper);
      * a var passes the perturbation UP to its callers when it reaches the var's return value;
      * a var value-perturbs a keyword it supplies when the slice reaches that keyword's
        written value, when the keyword is not written in the var's own form (nothing to
        slice), or when the perturbation reaches the return value opaquely and the keyword is a
-       DECLARED output; a keyword passed down to a writer that constructs it, when the
-       perturbation is handed to the callee the path starts with and that writer's parameters
-       reach the keyword."
+       DECLARED output; a shared-state key when the perturbation is handed to the call that
+       mutates or rebinds the state var; a keyword passed down to a writer (or a builder on
+       the way to one) that constructs it, when the perturbation is handed to the callee the
+       path starts with and the parameters of the function that constructs the keyword reach
+       it."
   [{:keys [reached via stale-via kw-producers passed-down seed-supply]} io-profiles dep]
   (let [seeds    (set (keys seed-supply))
         vars     (into seeds reached)
         supplied (reduce-kv (fn [m k vs] (reduce (fn [m v] (update m v (fnil conj #{}) k)) m vs))
                             {} kw-producers)
         dep*     (memoize (fn [v cause] (dep v cause)))
+        ;; `:state.<ns>/<var>` (shared-state key, §32.2) -> the state var
+        state-var (fn [k]
+                    (let [n (namespace k)]
+                      (when (and n (str/starts-with? n "state."))
+                        (symbol (subs n 6) (name k)))))
         unknown? (fn [d] (or (nil? d) (not (:found? d))))
-        ;; does the writer `w`, handed a perturbed argument, write it under `k`?
-        writes?  (fn [w k]
+        ;; does `w` (a writer, or a builder on the way to one), handed a perturbed argument,
+        ;; put it under `k`? / is `k` not written in `w`'s own form at all (nothing to slice)?
+        reaches? (fn [w k]
                    (let [d (dep* w {:params? true})]
-                     (or (unknown? d) (contains? (:keys d) k) (not (contains? (:literals d) k)))))]
+                     (or (unknown? d) (contains? (:keys d) k))))
+        absent?  (fn [w k]
+                   (let [d (dep* w {:params? true})]
+                     (and (not (unknown? d)) (not (contains? (:literals d) k)))))]
     (loop [vret #{} vkw #{} vaff seeds]
       (let [[vret' vkw' vaff']
             (reduce
@@ -598,7 +716,8 @@
                      cs    (into #{} (filter vret) (get stale-via v))
                      ks    (into #{} (filter vkw) (get via v))]
                  (if-not (or seed? (seq cs) (seq ks))
-                   [vret' vkw' vaff']
+                   ;; a direct caller of changed code runs it, even when nothing comes back
+                   [vret' vkw' (cond-> vaff' (some seeds (get stale-via v)) (conj v))]
                    (let [d      (dep* v {:seed? seed? :callees cs :keywords ks})
                          open?  (unknown? d)
                          flows? (or open? (seq (:keys d)) (:return d) (seq (:calls d)))
@@ -606,17 +725,23 @@
                          passed (get passed-down v)
                          own?   (fn [k]
                                   (or open?
+                                      ;; shared state: the perturbation is handed to the call
+                                      ;; that mutates / rebinds the state var
+                                      (when-let [sv (state-var k)] (contains? (:calls d) sv))
                                       (contains? (:keys d) k)
-                                      (and (not (contains? (:literals d) k)) (not (contains? passed k)))
+                                      (and (not (contains? (:literals d) k)) (not (contains? passed k))
+                                           (not (state-var k)))
                                       (and (= :opaque (:return d)) (contains? decl k))))
                          pass?  (fn [k]
-                                  (when-let [{:keys [writers through]} (get passed k)]
-                                    (and (not (contains? (:literals d) k))
-                                         (or open? (some (:calls d) through))
-                                         (some #(writes? % k) writers))))]
+                                  (when-let [{:keys [writers through builders]} (get passed k)]
+                                    (let [ws (into (set writers) builders)]
+                                      (and (not (contains? (:literals d) k))
+                                           (or open? (some (:calls d) through))
+                                           (or (some #(reaches? % k) ws)
+                                               (every? #(absent? % k) ws))))))]
                      [(cond-> vret' (or open? (:return d)) (conj v))
                       (into vkw' (filter #(or (own? %) (pass? %))) (get supplied v))
-                      (cond-> vaff' (or seed? (seq ks) flows?) (conj v))]))))
+                      (cond-> vaff' (or seed? (seq ks) (seq cs) flows?) (conj v))]))))
              [vret vkw vaff]
              vars)]
         (if (and (= vret vret') (= vkw vkw') (= vaff vaff'))
@@ -925,7 +1050,7 @@
         rules     (or rules default-rules)
         seeds     (mapv :sym changed)
         {:keys [reached call-reached via hop stale-via kw-producers kw-hop origins seed-supply
-                passed-down]
+                passed-down built-for]
          rcallers :reader-callers :as reach}
         (fixpoint-reach call-graph attribute-graph profiles seeds
                         {:dictionary dictionary :fixes fixes :rules rules
@@ -1012,10 +1137,16 @@
                          changed)
         dyn-sites  (:dynamic-keyword-sites frontier)
         radius     (into (set seeds) (map :target-sym) affects)
+        ;; rule `:builder-supply`: keyword -> the writers a stale builder's caller hands it to
+        built      (reduce (fn [m [_ ks]]
+                             (reduce-kv (fn [m k {:keys [writers]}] (update m k (fnil into (sorted-set)) writers))
+                                        m ks))
+                           {} built-for)
         keywords   (into (sorted-map)
                          (map (fn [[k producers]]
                                 [k (cond-> {:producers producers :hop (get kw-hop k)}
                                      (kw-delta k) (assoc :delta (kw-delta k))
+                                     (built k)    (assoc :built-for (built k))
                                      value        (assoc :dependence
                                                          (if (contains? (:value-keywords value) k)
                                                            :value :effect)))]))

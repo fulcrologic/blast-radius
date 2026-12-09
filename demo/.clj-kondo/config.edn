@@ -1,0 +1,4 @@
+{:lint-as {com.wsscode.pathom3.connect.operation/defresolver clojure.core/defn
+           com.wsscode.pathom3.connect.operation/defmutation clojure.core/defn
+           com.fulcrologic.fulcro.components/defsc           clojure.core/defn
+           com.fulcrologic.rad.attributes/defattr            clojure.core/def}}

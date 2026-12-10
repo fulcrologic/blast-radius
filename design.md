@@ -1447,8 +1447,11 @@ runtime:
   through it every caller, stale; an **added** method is a new seed with the same reach;
 - a protocol method calls every var that names its protocol (a record, an `extend-type`);
 - a configured dispatcher calls what is registered with it: `:dispatch-edges
-  {registrar dispatcher}` in `.blast-radius.edn` (re-frame's `reg-event-fx` → `dispatch`, a
-  handler table's `reg!` → its `dispatch!`). This one is project knowledge, so it is config.
+  {registrar dispatcher}` in `.blast-radius.edn` (a handler table's `reg!` → its `dispatch!`).
+  This one is project knowledge, so it is config. Only edges between project vars are kept: a
+  library registry with one global dispatcher (re-frame) would make every dispatching call
+  site stale on any handler edit, and its namespaced event ids already couple dispatcher to
+  handler by keyword.
 
 The `defmethod`'s own reference to the multimethod is a *registration*, not a call, and is
 dropped — otherwise every method would be stale whenever a sibling changed. A `defmethod`

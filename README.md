@@ -80,13 +80,16 @@ can be compared by the recall it buys and the radius it costs.
  :declaration-macros {myapp.pathom/defresolver :resolver}         ; wrapper macros, read by kind
  :component-macros   ["defscreen"]                                ; defsc-like macros
  :ownership-keywords #{:tenant/id}                                ; tenant identity
- :dispatch-edges     {re-frame.core/reg-event-fx re-frame.core/dispatch} ; registrar -> dispatcher
+ :dispatch-edges     {myapp.events/on! myapp.events/emit!}        ; your registrar -> your dispatcher
  :state-mutators     ["update-cache!"]                            ; fns that mutate their 1st arg
  :definition-forms   #{myapp.schema/defattr-spec}                 ; (head :some/key …) defines the key
  :function-macros    ["defhandler"]                               ; macros shaped like defn
  :void-fns           #{myapp.log/audit!}}                         ; called for effect: returns nothing
 ;; :sinks-file optional — defaults to the bundled Datomic/JDBC/HTTP/queue registry.
 ```
+
+Rather than write this by hand, open a session with your coding agent in the project and tell
+it to follow [docs/agent-setup.md](docs/agent-setup.md).
 
 An I/O boundary the tool does not know about is a silent recall hole: register facade
 namespaces (or, when the fn names differ, the facade fns in your own sinks file).
@@ -163,6 +166,8 @@ on a real codebase instead, run `blast-radius evaluate` there before and after (
 
 - [design.md](design.md) — the full model and rationale (the source of truth for intent).
 - [docs/USAGE.md](docs/USAGE.md) — install, flags, config, performance.
+- [docs/agent-setup.md](docs/agent-setup.md) — hand this to a coding agent to have it write
+  `.blast-radius.edn` for your project.
 - [demo/README.md](demo/README.md) — the demo app: what each file couples, what each scenario shows.
 - [formal-model.md](formal-model.md) — the soundness/minimality model.
 

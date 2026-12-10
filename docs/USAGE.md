@@ -75,6 +75,10 @@ count + recall frontier. Repo defaults to the current directory.
 
 ## Project config — `.blast-radius.edn`
 
+To have a coding agent write this file for your project, point it at
+[agent-setup.md](agent-setup.md): step-by-step instructions for surveying a codebase, choosing
+each key from evidence, and checking the result.
+
 Place at the repo root; merged under CLI flags. Keys mirror the flags:
 
 ```clojure
@@ -95,8 +99,8 @@ macro is a silent recall hole):
                       myapp.rad/defattr        :attribute}
  :component-macros   ["defscreen"]                          ; defsc-like macros (:query/:ident are reads)
  :ownership-keywords #{:tenant/id}                          ; tenant identity (default #{:company/id})
- :dispatch-edges     {re-frame.core/reg-event-fx            ; registrar -> the fn that dispatches to
-                      re-frame.core/dispatch}               ; what is registered with it
+ :dispatch-edges     {myapp.events/on!                      ; registrar -> the fn that dispatches to
+                      myapp.events/emit!}                   ; what is registered with it (both yours)
  :state-mutators     ["update-cache!"]                      ; project fns that mutate their FIRST argument
                                                             ; (beyond swap!/reset!/alter-var-root/…)
  :definition-forms   #{myapp.schema/defkey}                 ; (head :some/key …) DEFINES that key
@@ -112,7 +116,9 @@ What these five teach it:
 - **`:dispatch-edges`** — multimethods and protocols are followed automatically (a multimethod
   "calls" each `defmethod`, a protocol fn each implementation). A project's own registry is
   not: name the registering call and the dispatching fn, and a changed handler makes the
-  dispatcher's callers stale.
+  dispatcher's callers stale. Both must be functions of the project (inside `:ns-prefixes`). A
+  library's registry (re-frame) needs no entry: a namespaced event id already couples the code
+  that dispatches it to the handler registered under it, by keyword.
 - **`:state-mutators`** — an atom / ref / volatile / dynamic var held in a `def` couples its
   mutators to its readers under the key `:state.<ns>/<var>`. A var is recognized as state when
   something mutates it through a known mutator.

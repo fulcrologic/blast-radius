@@ -233,8 +233,9 @@
        `defrecord`/`deftype`/`extend-*`/`reify` implementing it — and, erring wide, anything
        else that mentions it), for each method of that protocol.
      * `:registered`  — `dispatcher -> site` for every call to a registrar listed in
-       `(:dispatch-edges opts)` = `{registrar-fq-sym dispatcher-fq-sym}` (project-specific:
-       re-frame `reg-event-fx` -> `dispatch`, a handler table's `reg!` -> its `dispatch!`).
+       `(:dispatch-edges opts)` = `{registrar-fq-sym dispatcher-fq-sym}` (project-specific: a
+       handler table's `reg!` -> its `dispatch!`; the caller keeps only edges between project
+       vars, so a library's registry is coupled by its namespaced keys instead).
 
    `:registrations` are the `defmethod` usages themselves: the registration references the
    multimethod but does not depend on its behavior, so the caller should drop those usages

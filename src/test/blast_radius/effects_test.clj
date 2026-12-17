@@ -82,7 +82,9 @@
   (testing "a dynamic var: the code that rebinds it reaches the code that reads it"
     (let [n (named (radius "dynamic-binding"
                            [[(str M "state.clj") "(binding [*tenant* (str t)]" "(binding [*tenant* (str \"x\" t)]"]]))]
-      (is (= #{:state.app.state/*tenant*} (n 'app.state/tenant-label))))))
+      (is (= #{:state.app.state/*tenant*} (n 'app.state/tenant-label)))
+      (is (not (contains? n 'app.state/as-system))
+          "another binder gives the var its own value; binding is not reading"))))
 
 (deftest auto-resolved-keywords-are-supply
   (let [n (named (radius "auto-resolved"

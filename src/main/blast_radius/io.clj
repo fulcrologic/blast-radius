@@ -299,6 +299,41 @@
            (= :find (token-value c)) true
            :else (recur (z/right c))))))
 
+(defn- logic-var?
+  "True when token `zloc` is a Datalog logic variable or source: `?x`, `_` or `$`/`$x`."
+  [zloc]
+  (let [v (token-value zloc)]
+    (and (symbol? v) (nil? (namespace v))
+         (let [n (name v)] (or (= "_" n) (str/starts-with? n "?") (str/starts-with? n "$"))))))
+
+(defn- datalog-clause?
+  "Returns true when `zloc` is a Datalog clause outside a `:find` literal — in a rules vector
+   (`'[[(rule ?c) [?e :k ?c]]]`) or a `:where` built separately: a data pattern vector that
+   starts with a logic variable (`[?e :invoice/total ?t]`, `[_ :k]`, `[$ ?e :k]`), or a
+   function clause given a source (`(missing? $ ?e :k)`, `(get-else $ ?e :k x)`). Data never
+   begins with a logic variable, so every keyword in one is an attribute being READ."
+  [zloc]
+  (case (z/tag zloc)
+    :vector (some-> (z/down zloc) logic-var?)
+    :list   (some-> (z/down zloc) z/right logic-var?)
+    false))
+
+(defn- lookup-ref?
+  "Returns true when `zloc` is a lookup ref or ident `[:company/id x]`: a 2-element vector whose
+   first element is a qualified keyword named `id` or `…-id` and whose second is a value (not a
+   keyword, so a key list `[:a/id :a/name]` is not one). It ADDRESSES an entity that
+   exists; it asserts nothing about the attribute, so the keyword is read."
+  [zloc]
+  (and (= :vector (z/tag zloc))
+       (when-let [c (z/down zloc)]
+         (let [k (token-value c)]
+           (and (qualified-keyword? k)
+                (let [n (name k)] (or (= "id" n) (str/ends-with? n "-id")))
+                (some? (z/right c))
+                ;; a value, not another keyword: `[:tenant/id :tenant/name]` is a key list
+                (not (keyword? (token-value (z/right c))))
+                (nil? (z/right (z/right c))))))))
+
 (def default-component-macros
   "Names (as written, namespace ignored) of component-defining macros whose options map
    carries `:query` / `:ident` — the client's DEMAND declaration (§28/§29)."
@@ -346,6 +381,8 @@
    component `:query`/`:ident`, or a pull/query pattern passed to a registered sink."
   [zloc {:keys [pattern-heads component-macros]}]
   (or (datalog-query? zloc)
+      (datalog-clause? zloc)
+      (lookup-ref? zloc)
       (component-query-value? zloc component-macros)
       (pattern-arg-position? zloc pattern-heads)))
 

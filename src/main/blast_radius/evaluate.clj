@@ -200,7 +200,7 @@
                                (map (fn [[k v]] [(keyword (subs (str k) 2)) v])))
                          (drop (count positional) args))
         csv        (fn [s f] (into #{} (map (comp f str/trim)) (str/split s #",")))
-        opts       (cond-> (dissoc pairs :out-file)
+        opts       (cond-> (cli/coerce-boundary-flags (dissoc pairs :out-file))
                      (first positional)    (assoc :rev (first positional))
                      (:commits pairs)      (update :commits parse-long)
                      (:max-files pairs)    (update :max-files parse-long)

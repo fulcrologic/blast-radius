@@ -155,3 +155,18 @@
 (deftest a-rebound-var-is-handed-the-value
   (let [d (dep "(defn with-tenant [t f] (binding [*tenant* (pick t)] (f)))" {:symbols ["pick"]})]
     (is (contains? (:calls d) '*tenant*))))
+
+(deftest keywords-handed-to-a-call
+  (let [handed #(slice/keywords-handed-to (slice/index-form %) #{"save!"})]
+    (testing "only what goes into the call's arguments"
+      (is (= #{:inv/total}
+             (handed "(defn f [c x] (let [s (fmt {:report/col 1})] (save! c {:inv/total x})))"))))
+    (testing "through a local, one step"
+      (is (= #{:inv/total :inv/paid?}
+             (handed "(defn f [c x] (let [m {:inv/total x :inv/paid? true} y {:other/k 1}] (save! c m)))"))))
+    (testing "through a threading form"
+      (is (= #{:inv/total}
+             (handed "(defn f [c x] (-> {:inv/total x} (save! c)))"))))
+    (testing "no such call: nil, the caller cannot be scoped"
+      (is (nil? (handed "(defn f [c x] (apply other c [x]))"))))))
+

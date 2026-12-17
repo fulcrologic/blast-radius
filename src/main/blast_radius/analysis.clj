@@ -99,11 +99,23 @@
                         var-usages)
      :keywords    (vec keywords)})))
 
-(def ^:private cached-analysis
-  "Memoized loader: reads a clj-kondo analysis EDN file (the `{:analysis …}` shape)
-   exactly once per process per file path, so the ~300MB dataico EDN is parsed once.
+(def ^:private last-analysis
+  "The most recently read analysis, `[edn-file analysis]`. One entry only: a dataico analysis is
+   several GB in memory, and `evaluate` reads one per commit."
+  (atom nil))
+
+(defn- cached-analysis
+  "Reads a clj-kondo analysis EDN file (the `{:analysis …}` shape), reusing the last one read
+   when it is the same file, so repeated reads of the ~400MB dataico EDN parse it once.
    Delegates the read to `keyword-index/read-analysis` for shape consistency."
-  (memoize kw-index/read-analysis))
+  [edn-file]
+  (let [[f a] @last-analysis]
+    (if (= f edn-file)
+      a
+      (do (reset! last-analysis nil)
+          (let [a (kw-index/read-analysis edn-file)]
+            (reset! last-analysis [edn-file a])
+            a)))))
 
 (defn read-cached
   "Returns the clj-kondo analysis map stored in `edn-file` (the `{:analysis …}` EDN
@@ -201,7 +213,8 @@
           ;; clj-kondo exits non-zero (2/3) when it finds lint warnings — that is NOT a failure
           ;; for our analysis use; an output that is missing or carries no analysis is.
           (let [analysis (when (and (.exists part) (pos? (.length part)))
-                           (try (kw-index/read-analysis part) (catch Exception _ nil)))]
+                           ;; Throwable: an OutOfMemoryError must not leave a 400MB `.part`
+                           (try (kw-index/read-analysis part) (catch Throwable _ nil)))]
             (when-not (map? analysis)
               (.delete part)
               (throw (ex-info "clj-kondo analysis failed" {:exit exit :err err :ref ref :paths paths})))

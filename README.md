@@ -84,7 +84,10 @@ can be compared by the recall it buys and the radius it costs.
  :state-mutators     ["update-cache!"]                            ; fns that mutate their 1st arg
  :definition-forms   #{myapp.schema/defattr-spec}                 ; (head :some/key …) defines the key
  :function-macros    ["defhandler"]                               ; macros shaped like defn
- :void-fns           #{myapp.log/audit!}}                         ; called for effect: returns nothing
+ :void-fns           #{myapp.log/audit!}                          ; called for effect: returns nothing
+ :plumbing-keywords  #{:myapp/connection}                         ; infrastructure keys: reported HIGH RISK, readers not enumerated
+ :hub-threshold      40                                           ; optional: any keyword read from >= 40 files gets the same treatment
+ :boundaries         #{:platform :reference :message :dispatch}}  ; the default; see Boundaries below
 ;; :sinks-file optional — defaults to the bundled Datomic/JDBC/HTTP/queue registry.
 ```
 
@@ -99,6 +102,35 @@ effect: a `defmethod` / `extend-type` / top-level registration is a unit of chan
 dispatching function calls; an atom or dynamic var couples the code that mutates it to the
 code that reads it; a function that computes a value and hands it to a writer supplies what
 that writer persists, and so does a pure function that builds the map its caller stores.
+
+### Boundaries: loose connections are not followed past the change
+
+Some call edges cross a boundary that makes the connection loose. The radius carries a change
+across one only from the var that actually changed, never transitively. The reason is visible
+in the code, so this is not a budget on depth or fan-out:
+
+- **platform** — a call is followed only on the platform it runs on. A JVM-only change does not
+  make browser code stale through a `.cljc` var (clj-kondo records each `.cljc` usage per `:lang`).
+- **reference** — a component (`defsc`, `defsc-form`, `defsc-report`, `defrouter`) or a mutation
+  that is named but not invoked: a route target, a `:router-targets` entry, a modal class, a
+  `:post-mutation` symbol. Composition is not a reference: a component inside `comp/get-query`,
+  `comp/factory`, `comp/computed-factory`, `comp/get-initial-state` or `comp/get-ident` stays a call.
+- **message** — a mutation invoked in the browser builds a transaction sent to the server; it does
+  not run the mutation's server body.
+- **dispatch** — a protocol or multimethod with two or more implementations, reached through one
+  of them. A change to the implementation itself still reaches the interface's callers. A
+  dispatcher with a single implementation is an indirect call, and a registry you declare in
+  `:dispatch-edges` stays a call.
+
+The value walks that decide what a caller supplies to a writer (pass-down, builder) follow only
+real calls; browser code hands a writer only client state (an atom), never data it persists. A seed does not supply the identity key a writer merely addresses with
+(`[:company/id id]` is a lookup ref, a read), the context a writer binds (`*request*`), or a
+library's envelope keys (`::form/delta`). A seed coupled only because a calling resolver declares
+output supplies only what that resolver declares. Datalog rule sets and `:where` clauses are
+reads. A writer's inferred writes count, from each direct caller, only the keywords that caller
+puts into what it hands the writer (its call's arguments, a local bound there, a form threaded into
+it) — not every keyword it constructs elsewhere. The run prints how many call
+edges each boundary cut. `:boundaries #{}` turns them off, and a subset ablates them one at a time.
 
 ## How it runs
 

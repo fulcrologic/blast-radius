@@ -97,8 +97,14 @@
 
    `call-graph` uses `:call-in` for direct callers. `io-profiles` is `{var-sym profile}` where
    each profile may carry `:outputs #{kw}`. Recall-first: this recovers only a LOWER BOUND on
-   writes (fully-dynamic tx-data is on the recall frontier, §21.5)."
-  [write-var call-graph io-profiles]
+   writes (fully-dynamic tx-data is on the recall frontier, §21.5).
+
+   `handed`, when given, is `(fn [caller writer])` -> the keywords `caller` writes into what it
+   hands to `writer` (`blast-radius.slice/keywords-handed-to`), or nil when the call cannot be
+   located. A caller then contributes only those of its outputs, not every keyword it
+   constructs elsewhere in its body (a report's column-formatter keys are not tx-data)."
+  ([write-var call-graph io-profiles] (infer-writes write-var call-graph io-profiles nil))
+  ([write-var call-graph io-profiles handed]
   (let [suppliers (if (get-in io-profiles [write-var :state-only-writer?])
                     ;; it mutates an atom / rebinds a var and calls no write sink: what its
                     ;; callers construct is not what it writes
@@ -110,8 +116,10 @@
                       ;; a caller's SHARED-STATE key (`:state-writes`, §32.2) is written by
                       ;; the caller's own `reset!`/`swap!`: it is not handed to this writer.
                       (cond->> (:outputs p)
-                        (not= v write-var) (remove (set (:state-writes p)))))))
-          suppliers)))
+                        (not= v write-var) (remove (set (:state-writes p)))
+                        (and handed (not= v write-var))
+                        (filter (let [h (handed v write-var)] (if h h (constantly true))))))))
+          suppliers))))
 
 ;;; ============================================================================
 ;;; PUBLIC ENTRY — SOURCE-GATED INFERRED I/O  (§10 / §21)
@@ -142,7 +150,9 @@
    `:source?` but must not be credited with WRITING the union of its callers' outputs.
    For each non-source WRITE: `:writes` = `infer-writes`, `:source? false`. Read fan-out is
    emitted only for sources (the §10 gate)."
-  [normalized call-graph io-profiles declared-profiles]
+  ([normalized call-graph io-profiles declared-profiles]
+   (inferred-io normalized call-graph io-profiles declared-profiles nil))
+  ([normalized call-graph io-profiles declared-profiles {:keys [handed]}]
   (let [defined  (into #{} (map :sym) (:var-definitions normalized))
         universe (into (into defined (keys io-profiles)) (keys declared-profiles))
         write?   (fn [v]
@@ -157,12 +167,12 @@
              w?   (write? v)]
          (cond
            src? (assoc acc v {:reads   (infer-reads v call-graph io-profiles)
-                              :writes  (if w? (infer-writes v call-graph io-profiles) #{})
+                              :writes  (if w? (infer-writes v call-graph io-profiles handed) #{})
                               :source? true})
            w?   (assoc acc v {:reads   #{}
-                              :writes  (infer-writes v call-graph io-profiles)
+                              :writes  (infer-writes v call-graph io-profiles handed)
                               :source? false})
            ;; pure reader / neither: §10 prune — nothing.
            :else acc)))
      {}
-     universe)))
+     universe))))

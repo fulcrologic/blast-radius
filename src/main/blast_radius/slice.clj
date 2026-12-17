@@ -560,3 +560,33 @@
      (if-not located?
        {:found? false :keys #{} :return nil :calls #{}}
        (assoc (flow index starts inside fn-macros (or sink-names #{}) (or void-calls #{})) :found? true)))))
+
+;;; ----------------------------------------------------------------------------
+;;; What a form hands to a named function
+;;; ----------------------------------------------------------------------------
+
+(defn keywords-handed-to
+  "Returns the keywords indexed form `index` writes into what it HANDS to a call of one of
+   `heads` (function names, namespace dropped): every keyword inside such a call's arguments,
+   inside the expression a local named there is bound to (one step), and, for a call inside a
+   threading form (`->`, `cond->`, `doto` …), inside the forms that thread into it. nil when
+   the form makes no such call (through `apply`, a macro, a function value), so the caller
+   cannot be scoped and must assume it hands everything it constructs."
+  [{:keys [nodes]} heads]
+  (let [calls  (filter #(contains? heads (head-name nodes %)) nodes)
+        inits  (local-inits nodes)
+        kws    (fn [id] (into #{} (comp (filter #(= :kw (:kind %))) (map :val)) (descendants-of nodes id)))
+        via    (fn [id] (concat (kws id)
+                                (for [s (descendants-of nodes id)
+                                      :when (= :sym (:kind s))
+                                      init (get inits (name (:val s)))
+                                      k (kws init)]
+                                  k)))
+        before (fn [c] (when-let [p (some-> (:parent c) nodes)]
+                         (when (or (thread-heads (head-name nodes p)) (cond-thread-heads (head-name nodes p)))
+                           (for [k (rest (:kids p)) :when (< (:idx (nodes k)) (:idx c))] k))))]
+    (when (seq calls)
+      (into #{}
+            (mapcat (fn [c] (mapcat via (concat (rest (:kids c)) (before c)))))
+            calls))))
+

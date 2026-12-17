@@ -418,6 +418,10 @@ Then tell the user, briefly:
 | `:effect-only` | `:name` \| `:skip` | `:name` | leave |
 | `:pass-down-depth` | integer | `2` | leave |
 | `:slicing` | boolean | `true` | leave |
+| `:boundaries` | subset of `#{:platform :reference :message :dispatch}` | all | leave — ablate only to measure |
+| `:presentation-prefixes` | vector of namespace prefixes | `[]` | UI namespaces whose reached vars supply nothing; measure first, the boundaries usually cover it |
+| `:plumbing-keywords` | set of keywords | `#{}` | a change supplying one is reported HIGH RISK (with its reader count) instead of naming every reader; see the frontier's `wide keywords` line for candidates |
+| `:hub-threshold` | integer | off | same treatment for any keyword read from at least N files; measure before using |
 | `:trust-list` | `{:keywords #{} :vars #{} :namespaces #{"prefix"}}` | `{}` | the user's decision only |
 | `:fixes`, `:rules` | sets | all on | leave |
 | `:base-clj-path` | path | — | leave unset |

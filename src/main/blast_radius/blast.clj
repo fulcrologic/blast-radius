@@ -243,6 +243,75 @@
   [attribute-graph k]
   (get-in attribute-graph [k :consumers] #{}))
 
+(def ^:private all-langs #{:clj :cljs})
+
+(defn persisting-writer?
+  "True when a `:writer?` profile persists data this project reads back: not an EGRESS-only
+   writer (every write sink an outbound transport: HTTP, a queue — marked by
+   `blast-radius.cli`) and not a writer only of shared state (a counter atom). Egress writers
+   are never pass-down writers; a state-only writer is handed only its state keys."
+  [p]
+  (boolean (and (:writer? p) (not (:egress-only? p)) (not (:state-only-writer? p))
+                (not (str/ends-with? (str (:file p)) ".cljs")))))
+
+(defn dynamic-state-key?
+  "True for the shared-state key of an earmuffed dynamic var (`:state.app.ctx/*request*`). The
+   value a writer binds is its own context, so it is never supply PASSED DOWN to it by a caller."
+  [k]
+  (boolean (and (keyword? k) (some-> (namespace k) (str/starts-with? "state."))
+                (re-matches #"\*.+\*" (name k)))))
+
+(defn var-langs
+  "The platforms var `v` runs on, from its file: `.clj` the JVM, `.cljs` the browser, anything
+   else (`.cljc`, a namespace node without a file) both."
+  [io-profiles v]
+  (let [f (str (get-in io-profiles [v :file]))]
+    (cond (str/ends-with? f ".cljs") #{:cljs}
+          (str/ends-with? f ".clj")  #{:clj}
+          :else                      all-langs)))
+
+(defn edge-langs
+  "The platforms on which `caller` really calls `callee` in `call-graph` (`:edge-langs`, built
+   by `blast-radius.cli/edge-facts`). A dispatch edge is a call on none. nil when the graph
+   carries no platform facts (a hand-built graph): every edge is then a call."
+  [call-graph caller callee]
+  (cond (contains? (:dispatch-pairs call-graph) [caller callee]) #{}
+        (:edge-langs call-graph) (get-in call-graph [:edge-langs [caller callee]] all-langs)))
+
+(defn boundary-of
+  "The boundary the edge `caller -> callee` crosses, or nil: `:dispatch` (a multimethod or
+   protocol dispatching to an implementation), `:reference` (a component or mutation named, not
+   invoked) or `:message` (a mutation invoked in the browser, which sends it to the server)."
+  [call-graph caller callee]
+  (if (contains? (:dispatch-pairs call-graph) [caller callee])
+    :dispatch
+    (get-in call-graph [:boundary [caller callee]])))
+
+(defn value-edge?
+  "True when `caller` can hand a value to `callee`: the edge is a real call on some platform. A
+   reference, a browser-side message or a dispatch hands nothing down."
+  [call-graph caller callee]
+  (let [ls (edge-langs call-graph caller callee)]
+    (or (nil? ls) (boolean (seq ls)))))
+
+(defn- browser-only?
+  "True when profile `p` is defined in a `.cljs` file: it runs only in the browser."
+  [p]
+  (str/ends-with? (str (:file p)) ".cljs"))
+
+(defn carry-langs
+  "The platforms on which caller `c` becomes stale from callee `v`, stale on `v-langs`: the
+   edge's real-call platforms that `v` is stale on, and — when `v` itself changed (`seed?`) —
+   every platform of `c` across a boundary, so a direct change still reaches what names it.
+   Empty means the edge does not carry the change."
+  [call-graph io-profiles c v v-langs seed?]
+  (let [ls (edge-langs call-graph c v)]
+    (if (nil? ls)
+      (var-langs io-profiles c)
+      (set/intersection (cond-> (set/intersection v-langs ls)
+                          (and seed? (boundary-of call-graph c v)) (into all-langs))
+                        (var-langs io-profiles c)))))
+
 (defn producers-of
   "Returns the set of var-syms that PRODUCE keyword `k` according to the `attribute-graph`
    (its `:producers` entry)."
@@ -266,7 +335,7 @@
             (recur frontier seen)
             (let [seen'   (conj seen v)
                   expand? (or (contains? seed-set v) (not (contains? gate-vars v)))
-                  callers (when expand? (get call-in v))]
+                  callers (when expand? (filter #(value-edge? call-graph % v) (get call-in v)))]
               (recur (into frontier (remove seen') callers) seen'))))
         seen))))
 
@@ -277,14 +346,15 @@
    through: a value is passed to a function, not to data."
   [call-graph io-profiles v depth gates]
   (let [call-out (:call-out call-graph)
-        step     (fn [x] (remove #(or (= v %) (contains? gates %)) (get call-out x)))]
+        step     (fn [x] (remove #(or (= v %) (contains? gates %) (not (value-edge? call-graph x %)))
+                                 (get call-out x)))]
     (for [hop (if (pos? depth) (step v) [])
           w   (loop [frontier #{hop}, seen #{hop}, d 1]
                 (let [nxt (into #{} (comp (mapcat step) (remove seen)) frontier)]
                   (if (or (>= d depth) (empty? nxt))
                     seen
                     (recur nxt (into seen nxt) (inc d)))))
-          :when (:writer? (get io-profiles w))]
+          :when (let [p (get io-profiles w)] (and (:writer? p) (not (:egress-only? p))))]
       [hop w])))
 
 (defn caller-writers
@@ -294,7 +364,7 @@
    Callers in `gates` are not walked through."
   [call-graph io-profiles v depth gates]
   (let [call-in (:call-in call-graph)
-        up      (fn [x] (remove #(= v %) (get call-in x)))
+        up      (fn [x] (remove #(or (= v %) (not (value-edge? call-graph % x))) (get call-in x)))
         callers (loop [frontier #{v}, seen #{}, d 0]
                   (let [nxt (into #{} (comp (remove #(and (not= v %) (contains? gates %)))
                                             (mapcat up) (remove seen))
@@ -304,7 +374,8 @@
                       (recur nxt (into seen nxt) (inc d)))))]
     (into {}
           (keep (fn [c]
-                  (when-let [ws (seq (map second (writers-near call-graph io-profiles c depth gates)))]
+                  (when-let [ws (seq (filter #(persisting-writer? (get io-profiles %))
+                                             (map second (writers-near call-graph io-profiles c depth gates))))]
                     [c (set ws)])))
           callers)))
 
@@ -334,7 +405,8 @@
         reached  (writers-near call-graph io-profiles v depth gates)
         mine     (when own? (outputs-of (get io-profiles v)))
         call-out (:call-out call-graph)
-        step     (fn [x] (remove #(or (= v %) (contains? gates %)) (get call-out x)))
+        step     (fn [x] (remove #(or (= v %) (contains? gates %) (not (value-edge? call-graph x %)))
+                                 (get call-out x)))
         ;; [[first-hop builder writers] …]: a callee `d` hops from `v` that still has a writer
         ;; within the `depth - d` hops left
         between  (for [hop   (distinct (map first reached))
@@ -463,16 +535,55 @@
      * `:old-profiles` (`{seed profile}` at the OLD ref, each optionally `:coupled?`; `{}` for
        an added var; absent when unknown) — rule `:old-side-supply`,
      * `:pass-down-depth` (call hops rules `:pass-down-supply` and `:builder-supply` look
-       ahead; default 2).
+       ahead; default 2),
+     * `:plumbing-keywords` (`#{kw}`, declared by the project) — infrastructure keywords
+       (`:datomic/connection`, an audit tag) that nearly everything reads. A change that supplies
+       one is NOT expanded to its readers: it is returned as `:plumbing` `{kw {:producers :hop}}`
+       so the caller can report it as a HIGH-RISK change to reason about locally. Nothing is
+       dropped silently: the keyword, who supplied it and its reader count are all reported.
+     * `:presentation-prefixes` (vector of namespace prefixes, declared by the project) — UI
+       namespaces. A reached var there consumes data and supplies none: it is still named as
+       affected, but it does not re-derive, pass down or build supply, so a screen that merely
+       calls a mutation does not fan the radius out through everything that mutation writes.
+   Call edges carry platform and boundary facts when the graph has them (`:edge-langs`,
+   `:boundary`, `:dispatch-pairs`, from `blast-radius.cli/edge-facts`). A caller becomes stale
+   only on the platforms its call is real on (a JVM-only change does not make browser code
+   stale through a `.cljc` var), and a boundary edge — a component or mutation named but not
+   invoked, a browser-side mutation message, a multimethod/protocol dispatch — carries the
+   change only from the var that changed. What was not followed is returned as `:cut`
+   `{reason #{[caller callee]}}`. The value walks of `:pass-down-supply` / `:builder-supply`
+   follow only real JVM calls.
+     * `:library-namespaces` (set of namespace-name strings) — code namespaces outside the project. A keyword
+       they qualify (`::form/delta` written in RAD) is a framework's envelope key, read
+       generically; F1 does not count it as supply.
+     * `:sink-vars` (`#{sym}`) — the registered I/O sinks. Reached, a sink re-derives nothing:
+       a facade writes what its callers hand it, which their own supply covers. A var that
+       runs only in the browser re-derives only client `:state.*` keys: it persists nothing.
+     * `:hub-threshold` (integer, opt-in) — the same treatment for ANY keyword read from at
+       least that many files, so a cascade through `:party/identification` stops being
+       enumerated without every such keyword being declared by hand.
    F1/F2 narrow each var's produced set; F3 bars identity/ownership re-injection in the cascade;
    F4 drops declarative seeds from the call closure; F5 stops call-staleness at `def` registries."
   ([call-graph attribute-graph io-profiles seeds]
    (fixpoint-reach call-graph attribute-graph io-profiles seeds {}))
   ([call-graph attribute-graph io-profiles seeds
-    {:keys [dictionary fixes rules declarative-seeds gate-vars old-profiles pass-down-depth]
+    {:keys [dictionary fixes rules declarative-seeds gate-vars old-profiles pass-down-depth
+            plumbing-keywords hub-threshold presentation-prefixes library-namespaces sink-vars]
      :or   {dictionary {} fixes default-fixes rules default-rules declarative-seeds #{}
-            gate-vars #{} old-profiles {} pass-down-depth 2}}]
+            gate-vars #{} old-profiles {} pass-down-depth 2 plumbing-keywords #{}
+            library-namespaces #{} sink-vars #{}}}]
    (let [seed-set    (set seeds)
+         plumbing    (set plumbing-keywords)
+         ;; a keyword is a hub when declared plumbing, or (opt-in) read from >= `hub-threshold` files
+         reader-files (memoize (fn [k] (count (into #{} (keep #(get-in io-profiles [% :file]))
+                                                   (consumers-of attribute-graph k)))))
+         ;; a REACHED (non-seed) var in a presentation namespace consumes data; it re-derives no
+         ;; supply (no re-derivation, pass-down or builder), though a changed one still seeds.
+         present?    (fn [v] (and (seq presentation-prefixes) (not (contains? seed-set v))
+                                  (let [n (namespace v)]
+                                    (boolean (and n (some #(str/starts-with? (str n ".") %) presentation-prefixes))))))
+         hub?        (fn [k] (or (contains? plumbing k)
+                                 (and hub-threshold (>= (reader-files k) hub-threshold))))
          call-in     (:call-in call-graph)
          role-rule?  (contains? rules :write-path-supply)
          stale-rule? (contains? rules :stale-producers)
@@ -487,7 +598,10 @@
          call-seeds  (if (contains? fixes :f4) (set/difference seed-set (set declarative-seeds)) seed-set)
          ;; F5: call-staleness does not propagate through `def` data registries (gate-vars).
          gates       (if (contains? fixes :f5) (set gate-vars) #{})
-         f1          (fn [ks] (cond->> ks (contains? fixes :f1) (into #{} (remove structural-nondomain?))))
+         ;; F1, plus keywords namespaced by a LIBRARY code namespace (`::form/delta` is
+         ;; `:com.fulcrologic.rad.form/delta`): a framework's envelope keys, read generically
+         library-kw? (fn [k] (contains? library-namespaces (namespace k)))
+         f1          (fn [ks] (cond->> ks (contains? fixes :f1) (into #{} (remove #(or (structural-nondomain? %) (library-kw? %))))))
          supplies?   (if role-rule? producer? source?)
          ;; SEED supply is high-recall: a seed produces what it CONSTRUCTS (full syntactic
          ;; `:outputs` included — F2 is NOT applied to seeds). F2 + F3 apply ONLY to
@@ -509,44 +623,90 @@
                                         (gated-transitive-callers call-graph [s] gates)))
                             (boolean (and (contains? call-seeds s) (seq (handed-up s)))))
                            (source? p))))
+         ;; a seed coupled ONLY because a caller DECLARES output (a resolver: no write path of
+         ;; its own, no writer above it) reaches readers only through what that caller
+         ;; declares; the rest of what it builds goes into arguments, not the output
+         declared-only (fn [s]
+                         (let [p (get io-profiles s)]
+                           (when (and role-rule? (contains? call-seeds s)
+                                      (not (:write-path? p)) (not (producer? p)) (empty? (handed-up s)))
+                             (let [ps (into [] (comp (remove #{s}) (map io-profiles) (filter producer?))
+                                            (gated-transitive-callers call-graph [s] gates))]
+                               (when (and (seq ps) (every? #(and (seq (:declared-outputs %)) (not (:writer? %))) ps))
+                                 (into #{} (mapcat :declared-outputs) ps))))))
          seed-info   (into {}
                            (map (fn [s]
-                                  [s (seed-supply (get io-profiles s)
-                                                  (when old-rule? (get old-profiles s))
-                                                  (coupled? s) produced)]))
+                                  (let [allowed  (declared-only s)
+                                        produced (if allowed
+                                                   (fn [p] (into #{} (filter allowed) (produced p)))
+                                                   produced)]
+                                    [s (seed-supply (get io-profiles s)
+                                                    (when old-rule? (get old-profiles s))
+                                                    (coupled? s) produced)])))
                            seed-set)
          low-signal  (fn [ks] (cond->> ks
                                 (contains? fixes :f3) (into #{} (remove #(low-signal-supply? % dictionary)))))
          rederive    (fn [v]
                        (let [p (get io-profiles v)]
-                         (if (supplies? p)
-                           (low-signal (f1 (produced-keywords p fixes)))
-                           #{})))
+                         (cond
+                           ;; a registered I/O sink (a facade) writes what its callers hand it;
+                           ;; their own supply already covers that
+                           (contains? sink-vars v) #{}
+                           ;; posting to Slack, or bumping a counter atom, persists no domain key
+                           (or (:egress-only? p) (:state-only-writer? p))
+                           (low-signal (f1 (set (:state-writes p))))
+                           (and (supplies? p) (not (present? v)) (not (:defines-keyword p)))
+                           (cond->> (low-signal (f1 (produced-keywords p fixes)))
+                             ;; browser code persists nothing: only its own client state
+                             (= #{:cljs} (var-langs io-profiles v))
+                             (into #{} (filter #(some-> (namespace %) (str/starts-with? "state.")))))
+                           :else #{})))
          ;; pass-down: what the writers `v` hands values to construct, and — for a stale caller
          ;; (a seed already supplies its constructed set) — what `v` constructs for them. F3
          ;; bars identity/ownership keys for non-seeds, as in `rederive`.
          pass-down   (fn [v]
-                       (when pass-rule?
+                       (when (and pass-rule? (not (present? v)))
                          (let [seed? (contains? seed-set v)
                                pd    (pass-down-keys call-graph io-profiles v pass-down-depth gates
-                                                     #(f1 (set (:outputs %))) (not seed?))
-                               ok    (if seed? (set (keys pd)) (low-signal (set (keys pd))))]
-                           (select-keys pd ok))))
+                                                     ;; a writer only of state (a counter atom)
+                                                     ;; is handed nothing it persists but the state
+                                                     ;; and browser code persists only client state
+                                                     #(f1 (set (if (or (:state-only-writer? %) (browser-only? %))
+                                                                 (filter (fn [k] (some-> (namespace k) (str/starts-with? "state."))) (:outputs %))
+                                                                 (:outputs %))))
+                                                     (not seed?))
+                               ;; a seed keeps what it constructs itself; of what its writers
+                               ;; construct, identity/ownership keys (the entity a writer
+                               ;; addresses, `[:company/id id]`) are barred as for any non-seed
+                               own   (f1 (set (:outputs (get io-profiles v))))
+                               ok    (if seed?
+                                       (into (low-signal (set (keys pd))) (filter own) (keys pd))
+                                       (low-signal (set (keys pd))))]
+                           (select-keys pd (remove dynamic-state-key? ok)))))
          ;; builder: what a stale caller constructs for a caller that hands it to a writer (a
          ;; seed in that position is write-coupled and already supplies its constructed set).
          built-for   (fn [v]
-                       (when-not (contains? seed-set v)
+                       (when-not (or (contains? seed-set v) (present? v))
                          (when-let [cw (seq (handed-up v))]
                            (let [ws (into #{} (mapcat val) cw)
                                  cs (into #{} (map key) cw)]
                              (into {}
                                    (map (fn [k] [k {:writers ws :through cs}]))
-                                   (low-signal (f1 (set (:outputs (get io-profiles v))))))))))
+                                   (remove dynamic-state-key? (low-signal (f1 (set (:outputs (get io-profiles v)))))))))))
          min-hop     (fn [st v h] (update-in st [:hop v] (fnil min h) h))
          ;; `v` perturbs keywords `ks` at hop `h`: record the producer and reach every reader.
          perturb     (fn [q st v ks h]
                        (let [st     (reduce (fn [st k] (update-in st [:kw-producers k] (fnil conj #{}) v)) st ks)
                              new-ks (remove (:perturbed st) ks)
+                             ;; plumbing keywords are recorded, never expanded to their readers
+                             plumb  (filter hub? new-ks)
+                             new-ks (remove hub? new-ks)
+                             st     (reduce (fn [st k]
+                                              (-> st
+                                                  (update :perturbed conj k)
+                                                  (update :plumbing conj k)
+                                                  (assoc-in [:kw-hop k] h)))
+                                            st plumb)
                              h'     (inc h)]
                          (reduce
                           (fn [[q st] k]
@@ -575,7 +735,8 @@
             st {:hop (zipmap seed-set (repeat 0)) :call-done #{} :supply-done #{} :pass-done #{}
                 :call-reached #{} :reader-callers #{} :rcall-done #{}
                 :readers #{} :via {} :stale-via {} :passed-down {} :built-for {}
-                :perturbed #{} :kw-producers {} :kw-hop {}}]
+                :perturbed #{} :plumbing #{} :kw-producers {} :kw-hop {}
+                :stale-langs (into {} (map (fn [s] [s (var-langs io-profiles s)])) seed-set) :cut {}}]
        (if-let [[kind v h] (peek q)]
          (case kind
            ;; Edge (A): callers of a changed / stale var are stale. `:rcall` is the same edge
@@ -587,17 +748,32 @@
                      (and (not pure?) (contains? (:rcall-done st) v)))
                (recur (pop q) st)
                (let [expand? (or (contains? call-seeds v) (not (contains? gates v)))
-                     callers (when expand?
-                               (cond->> (remove #{v} (get call-in v))
-                                 (not pure?) (remove seed-set)))
+                     v-langs (get-in st [:stale-langs v] (var-langs io-profiles v))
+                     ;; each candidate caller with the platforms it becomes stale on; an edge
+                     ;; that carries none (a boundary past the change, or the wrong platform)
+                     ;; is cut and disclosed
+                     stepped (when expand?
+                               (map (fn [c] [c (carry-langs call-graph io-profiles c v v-langs
+                                                            (contains? seed-set v))])
+                                    (cond->> (remove #{v} (get call-in v))
+                                      (not pure?) (remove seed-set))))
+                     callers (keep (fn [[c ls]] (when (seq ls) c)) stepped)
                      h'      (inc h)
-                     st'     (reduce (fn [st c]
-                                       (-> st
-                                           (update (if pure? :call-reached :reader-callers) conj c)
-                                           (update-in [:stale-via c] (fnil conj #{}) v)
-                                           (min-hop c h')))
+                     st'     (reduce (fn [st [c ls]]
+                                       (if (empty? ls)
+                                         (update-in st [:cut (or (boundary-of call-graph c v) :platform)]
+                                                    (fnil conj #{}) [c v])
+                                         (let [old   (get-in st [:stale-langs c])
+                                               grow? (and old (not (set/subset? ls old)))]
+                                           (cond-> (-> st
+                                                       (update (if pure? :call-reached :reader-callers) conj c)
+                                                       (update-in [:stale-via c] (fnil conj #{}) v)
+                                                       (update-in [:stale-langs c] (fnil into #{}) ls)
+                                                       (min-hop c h'))
+                                             ;; newly stale on another platform: expand it again
+                                             grow? (update :call-done disj c)))))
                                      (update st (if pure? :call-done :rcall-done) conj v)
-                                     callers)
+                                     stepped)
                      q'      (into (pop q)
                                    (mapcat (fn [c] (cond-> [[kind c h']]
                                                      stale-rule? (conj [:supply c h'])
@@ -626,7 +802,7 @@
                    [q' st'] (perturb (pop q) st v (distinct (concat (keys pd) (keys bf))) h)]
                (recur q' st'))))
          (let [{:keys [call-reached reader-callers readers via stale-via perturbed kw-producers
-                       kw-hop hop passed-down built-for]} st
+                       kw-hop hop passed-down built-for cut] plumbed :plumbing} st
                ;; a seed whose ONLY witness is its own supply keyword(s) is not a downstream
                ;; candidate of itself.
                self-only? (fn [s] (and (not (contains? call-reached s))
@@ -651,6 +827,10 @@
             :stale-via    stale-via
             :kw-producers kw-producers
             :kw-hop       kw-hop
+            :cut          cut
+            :plumbing     (into (sorted-map)
+                                (map (fn [k] [k {:producers (get kw-producers k) :hop (get kw-hop k)}]))
+                                plumbed)
             :origins      (seed-origins seed-set succ)
             :seed-supply  seed-info
             :passed-down  passed-down
@@ -855,7 +1035,7 @@
    removal is the user's explicit trust-list, disclosed here (§7)."
   [{:keys [trust-list-excluded trust-list-fired dynamic-keywords sink-namespaces old-side-skipped
            pure-reader-seeds reader-callers wire-sinks-off effect-only ns-forms-changed
-           unparsed-vars]}]
+           unparsed-vars high-risk wide-keywords wide-threshold presentation boundary-cuts]}]
   (cond-> [(if dynamic-keywords
              (let [{:keys [total in-radius]} dynamic-keywords]
                (str "dynamic keywords: " total " runtime `(keyword …)` construction site(s) in the "
@@ -875,6 +1055,29 @@
              (str "coverage assumes the sink registry is complete for this project's I/O stack; registered: "
                   (listed 12 (sort (map str sink-namespaces))))
              (str "coverage assumes sinks.edn complete for: " (str/join " / " sink-families)))]
+    (seq high-risk)
+    (conj (str "HIGH RISK: " (count high-risk) " plumbing/hub keyword(s) (:plumbing-keywords, :hub-threshold) supplied by this "
+               "change; their readers are NOT enumerated — reason about the change locally: "
+               (listed 10 (map (fn [{:keys [keyword at readers reader-files declared?]}]
+                                 (str keyword " at " (listed 3 (map str at))
+                                      " (read by " readers " var(s) in " reader-files " file(s)"
+                                      (when-not declared? ", hub by reader count") ")"))
+                               high-risk))))
+    (seq boundary-cuts)
+    (conj (str "boundaries: " (reduce + (map (comp count val) boundary-cuts)) " call edge(s) not followed — "
+               (str/join ", " (map (fn [[r es]] (str (count es) " " (name r))) (sort-by key boundary-cuts)))
+               " (reference: a component/mutation named, not invoked; message: a mutation sent from the "
+               "browser; dispatch: a multimethod/protocol reached through one implementation; platform: "
+               "a call that does not run where the callee is stale). A changed var still crosses one boundary"))
+    presentation
+    (conj (str "presentation namespaces " (pr-str (:prefixes presentation)) ": " (:vars presentation)
+               " reached var(s) there are named as affected but supply no keywords (:presentation-prefixes) — "
+               "what they hand to a writer is not followed"))
+    (seq wide-keywords)
+    (conj (str "wide keywords: " (count wide-keywords) " perturbed keyword(s) are read by >= " wide-threshold
+               " files each and fan the radius out; if they are infrastructure rather than domain data, "
+               "declare them in :plumbing-keywords: "
+               (listed 10 (map (fn [[k n]] (str k " (" n " files)")) wide-keywords))))
     (pos? (or wire-sinks-off 0))
     (conj (str "client->server params: " wire-sinks-off " wire sink(s) are registered but rule :wire-writes is off — "
                "keywords a client sends in a mutation/transaction are not supply for the server code reading them"))
@@ -1044,19 +1247,26 @@
    `:trust-list-excluded` is the number removed ONLY by the trust-list."
   [{:keys [changed call-graph attribute-graph inferred-io io-profiles dictionary trust-list fixes
            rules declarative-seeds gate-vars old-profiles frontier pass-down-depth dependence
-           effect-only]}]
+           effect-only plumbing-keywords hub-threshold wide-threshold presentation-prefixes
+           library-namespaces sink-vars]
+    :or {wide-threshold 40}}]
   (let [profiles  (or io-profiles inferred-io {})
         fixes     (or fixes default-fixes)
         rules     (or rules default-rules)
         seeds     (mapv :sym changed)
         {:keys [reached call-reached via hop stale-via kw-producers kw-hop origins seed-supply
-                passed-down built-for]
+                passed-down built-for plumbing cut]
          rcallers :reader-callers :as reach}
         (fixpoint-reach call-graph attribute-graph profiles seeds
                         {:dictionary dictionary :fixes fixes :rules rules
                          :declarative-seeds (or declarative-seeds #{}) :gate-vars (or gate-vars #{})
                          :old-profiles (or old-profiles {})
-                         :pass-down-depth (if (some? pass-down-depth) pass-down-depth 2)})
+                         :pass-down-depth (if (some? pass-down-depth) pass-down-depth 2)
+                         :plumbing-keywords (or plumbing-keywords #{})
+                         :hub-threshold hub-threshold
+                         :presentation-prefixes presentation-prefixes
+                         :library-namespaces (or library-namespaces #{})
+                         :sink-vars (or sink-vars #{})})
         ;; §33: which of the named couplings carry a changed value (nil = not sliced: all do).
         value     (when dependence (value-reach reach profiles dependence))
         dep-of    (fn [target]
@@ -1142,9 +1352,28 @@
                              (reduce-kv (fn [m k {:keys [writers]}] (update m k (fnil into (sorted-set)) writers))
                                         m ks))
                            {} built-for)
+        reader-files (fn [k] (into #{} (keep #(file-of profiles %)) (consumers-of attribute-graph k)))
+        ;; HIGH RISK: a changed var supplies a declared plumbing keyword. Its readers are not
+        ;; enumerated; the entry says where the change is and how much it could touch.
+        high-risk  (into []
+                         (map (fn [[k {:keys [producers hop]}]]
+                                {:keyword      k
+                                 :declared?    (contains? (set plumbing-keywords) k)
+                                 :at           (vec (sort-by str producers))
+                                 :hop          hop
+                                 :readers      (count (consumers-of attribute-graph k))
+                                 :reader-files (count (reader-files k))}))
+                         plumbing)
+        ;; perturbed keywords read by very many files: candidates for `:plumbing-keywords`
+        wide       (->> (keys kw-producers)
+                        (remove #(contains? plumbing %))
+                        (keep (fn [k] (let [n (count (reader-files k))] (when (>= n wide-threshold) [k n]))))
+                        (sort-by (juxt (comp - second) (comp str first)))
+                        vec)
         keywords   (into (sorted-map)
                          (map (fn [[k producers]]
                                 [k (cond-> {:producers producers :hop (get kw-hop k)}
+                                     (contains? plumbing k) (assoc :high-risk true)
                                      (kw-delta k) (assoc :delta (kw-delta k))
                                      (built k)    (assoc :built-for (built k))
                                      value        (assoc :dependence
@@ -1156,12 +1385,21 @@
            :named-count         (count affects)
            :named-by-hop        (into (sorted-map) (frequencies (map :hop affects)))
            :trust-list-excluded excluded
+           :high-risk           high-risk
+           :boundary-cuts       (into (sorted-map) (map (fn [[r es]] [r (count es)])) cut)
            :recall-frontier     (recall-frontier
                                  (cond-> (assoc (dissoc frontier :dynamic-keyword-sites)
                                                 :reader-callers (when (contains? rules :reader-callers)
                                                                   (count rcallers))
                                                 :trust-list-excluded excluded
                                                 :trust-list-fired    fired
+                                                :high-risk           high-risk
+                                                :presentation        (when (seq presentation-prefixes)
+                                                                       {:prefixes presentation-prefixes
+                                                                        :vars     (count (filter (fn [v] (let [n (namespace v)] (and n (some #(str/starts-with? (str n ".") %) presentation-prefixes)))) reached))})
+                                                :boundary-cuts       cut
+                                                :wide-keywords       wide
+                                                :wide-threshold      wide-threshold
                                                 :effect-only (when (pos? effects)
                                                                (if skip? {:skipped effects} {:named effects}))
                                                 :ns-forms-changed

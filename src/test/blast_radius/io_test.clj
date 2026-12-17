@@ -28,6 +28,25 @@
     (is (= #{:invoice/paid?}
            (:outputs (roles "(defn f [c] (d/q '[:find ?e :where [?e :invoice/id]] c) [{:invoice/paid? true}])"))))))
 
+(deftest datalog-rules-and-clauses-are-reads
+  (testing "a rules vector passed as % has no :find, but only reads"
+    (let [r (roles "(def missing-rule '[[(open ?c) [?e :employee/contracts ?c] [?c :contract/type :contract.type/indefinite] (missing? $ ?c :contract/end)]])")]
+      (is (= #{} (:outputs r)))
+      (is (= #{:employee/contracts :contract/type :contract.type/indefinite :contract/end} (:reads r)))))
+  (testing "where clauses built apart from the :find"
+    (is (= #{} (:outputs (roles "(defn w [x] (into '[[?e :invoice/status ?s]] x))")))))
+  (testing "a data vector that does not start with a logic variable is still construction"
+    (is (contains? (:outputs (roles "(defn t [e] [{:invoice/paid? true}])")) :invoice/paid?))))
+
+(deftest lookup-refs-address-an-entity
+  (let [r (roles "(defn save [c id] (transact c [{:electronic-purchase/company [:company/id id] :electronic-purchase/total 1}]))")]
+    (is (= #{:electronic-purchase/company :electronic-purchase/total} (:outputs r)))
+    (is (contains? (:reads r) :company/id)))
+  (testing "a key list is not a lookup ref"
+    (is (contains? (:outputs (roles "(defn k [t] (select-keys t [:tenant/id :tenant/name]))")) :tenant/name)))
+  (testing "a map key :company/id still constructs it"
+    (is (contains? (:outputs (roles "(defn mk [id] {:company/id id})")) :company/id))))
+
 (deftest component-query-and-ident-are-reads
   (let [r (roles (str "(defsc Card [this {:invoice/keys [id] :as props}]"
                       " {:query [:invoice/id {:invoice/items (comp/get-query Item)}]"

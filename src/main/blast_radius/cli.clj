@@ -165,10 +165,15 @@
                                 acc)))
                           {} call-usages)
           state?  (into #{} (mapcat val) writes)
+          ;; binding an earmuffed `*dynamic*` var gives it a value for the callees; it does not
+          ;; read the value an unrelated binder set
+          dynamic? (fn [v] (re-matches #"\*.+\*" (name v)))
+          binds?   (fn [caller t] (and (dynamic? t) (contains? (get writes caller) t)))
           reads   (reduce (fn [acc u]
                             (let [caller (usage-caller u)
                                   t      (target u)]
-                              (if (and caller (contains? state? t) (contains? profiles caller))
+                              (if (and caller (contains? state? t) (contains? profiles caller)
+                                       (not (binds? caller t)))
                                 (update acc caller (fnil conj #{}) (state-key t))
                                 acc)))
                           {} call-usages)
@@ -305,6 +310,28 @@
                             m))
                         m (get by-file filename)))
               {} (ki/qualified-keyword-rows normalized)))))
+
+(defn- var-indexer
+  "Returns a memoized `(fn [sym])` -> the slicer index (`slice/index-form`) of var `sym`'s
+   form, re-read from `src-root` by its analysis row range, or nil when it cannot be read."
+  [normalized src-root]
+  (let [var-def  (into {} (map (juxt :sym identity)) (:vars normalized))
+        aliases  (reduce (fn [m {:keys [filename alias to]}]
+                           (cond-> m (and alias to) (assoc-in [filename alias] to)))
+                         {} (:namespace-usages normalized))
+        lines-of (memoize (fn [filename]
+                            (try (with-open [r (jio/reader (absolute-path src-root filename))]
+                                   (vec (line-seq r)))
+                                 (catch Exception _ []))))]
+    (memoize
+     (fn [sym]
+       (when-let [{:keys [ns filename row end-row]} (var-def sym)]
+         (let [lines (lines-of filename)
+               slice (when (and row (seq lines))
+                       (subvec lines (min (dec row) (count lines)) (min (or end-row row) (count lines))))]
+           (when (seq slice)
+             (slice/index-form (str/join "\n" slice)
+                               {:auto-resolve (bio/auto-resolver ns (get aliases filename))}))))))))
 
 (defn- dependence-fn
   "Returns the per-var slicer `blast/value-reach` asks (design §33): `(fn [var cause])` ->
@@ -598,6 +625,107 @@
               (map #(dissoc % :col)))
         (:call-usages normalized)))
 
+(def default-boundaries
+  "The call-edge boundaries `blast/fixpoint-reach` does not carry a change across past the var
+   that changed (see `edge-facts`), all ON. Ablate with `:boundaries` in `.blast-radius.edn`.
+     :platform  — a call is followed only on the platform (clj / cljs) it runs on.
+     :reference — a component or mutation named but not invoked is not a call.
+     :message   — a mutation invoked in the browser is a message to the server, not a call.
+     :dispatch  — a protocol or multimethod dispatch edge carries only a change to the
+                  implementation itself (a project's `:dispatch-edges` registries stay calls)."
+  #{:platform :reference :message :dispatch})
+
+(def ^:private default-component-macro-names
+  #{"defsc" "defsc-form" "defsc-report" "defrouter"})
+
+(defn- usage-lang
+  "The platform a call usage runs on: clj-kondo's `:lang` (set for `.cljc` files, one usage
+   per platform), else the file extension."
+  [{:keys [lang filename]}]
+  (or lang (if (and filename (str/ends-with? (str filename) ".cljs")) :cljs :clj)))
+
+(defn edge-facts
+  "Returns the boundary facts of the project call graph, from `normalized`'s call usages:
+
+     * `:edge-langs` `{[caller callee] #{lang}}` — the platforms on which `caller` really
+       CALLS `callee`. A usage is not a call when it crosses a boundary:
+         - `:reference` — a component (`defsc`, `defsc-form`, `defsc-report`, `defrouter`, the
+           project's `:component-macros`) or a mutation named without being invoked: a route
+           target, a `:router-targets` entry, a modal class, a `:post-mutation` symbol;
+         - `:message`   — a `defmutation` invoked on `:cljs`: in the browser that builds a
+           transaction element sent to the server; it does not run the mutation's body.
+     * `:boundary` `{[caller callee] reason}` — every edge with at least one such usage.
+
+   The fixpoint carries staleness along an edge only on the platforms in `:edge-langs`, and
+   across a boundary only from the var that changed (see `blast/fixpoint-reach`)."
+  [normalized ns-prefixes component-macros boundaries]
+  (let [on?         (fn [b] (contains? boundaries b))
+        macro-names (reduce (fn [m {:keys [sym defined-by]}]
+                              (cond-> m defined-by (update sym (fnil conj #{}) (name (symbol defined-by)))))
+                            {} (:vars normalized))
+        comps       (into default-component-macro-names (map name) component-macros)
+        component?  (fn [v] (some comps (get macro-names v)))
+        mutation?   (fn [v] (contains? (get macro-names v) "defmutation"))
+        caller      (fn [{:keys [from from-var]}] (if from-var (symbol (str from) (str from-var)) from))
+        ;; spans of composition calls (`comp/get-query X`, `comp/factory X` …): a component named
+        ;; inside one is composed — its query, ident or render become part of the caller's
+        compose     #{"get-query" "factory" "computed-factory" "get-initial-state" "get-ident"}
+        spans       (group-by :filename
+                              (filter #(and (:arity %) (contains? compose (str (:name %))) (:end-row %))
+                                      (:call-usages normalized)))
+        composed?   (fn [{:keys [filename row col]}]
+                      (some (fn [{r :row c :col er :end-row ec :end-col}]
+                              (and (or (> row r) (and (= row r) (> col c)))
+                                   (or (< row er) (and (= row er) (< col ec)))))
+                            (get spans filename)))
+        callee      (fn [{:keys [to-ns callee]}] (symbol (str to-ns) (str callee)))
+        mine?       (fn [s] (let [n (str (or (namespace s) s))] (some #(str/starts-with? n %) ns-prefixes)))]
+    (reduce (fn [acc u]
+              (let [c (caller u) v (callee u)]
+                (if-not (and c (mine? c) (mine? v))
+                  acc
+                  (let [lang   (usage-lang u)
+                        reason (cond (and (on? :reference) (nil? (:arity u)) (or (component? v) (mutation? v))
+                                          (not (composed? u)))                                     :reference
+                                     (and (on? :message) (= :cljs lang) (mutation? v))                       :message)]
+                    (if reason
+                      (-> acc
+                          (update-in [:edge-langs [c v]] (fnil identity #{}))
+                          (update :boundary assoc [c v] reason))
+                      (update-in acc [:edge-langs [c v]] (fnil conj #{}) lang))))))
+            {:edge-langs {} :boundary {}}
+            (:call-usages normalized))))
+
+(defn coerce-boundary-flags
+  "Coerces the string values of the command-line flags `--plumbing-keywords :a/b,:c/d`,
+   `--hub-threshold n`, `--presentation-prefixes a.,b.|none` and
+   `--boundaries platform,reference|none`, `--effect-only name|skip`, `--pass-down-depth n` and
+   `--slicing false` in `pairs` (`{flag-keyword string}`). Shared by the run and `evaluate`
+   commands."
+  [pairs]
+  (let [csv (fn [s] (mapv str/trim (str/split s #",")))]
+    (cond-> pairs
+      (:plumbing-keywords pairs)     (update :plumbing-keywords #(into #{} (map (fn [k] (keyword (subs k 1)))) (csv %)))
+      (:hub-threshold pairs)         (update :hub-threshold parse-long)
+      (:effect-only pairs)           (update :effect-only keyword)
+      (:pass-down-depth pairs)       (update :pass-down-depth parse-long)
+      (:slicing pairs)               (update :slicing #(not= "false" %))
+      (:presentation-prefixes pairs) (update :presentation-prefixes #(if (= "none" %) [] (csv %)))
+      (:boundaries pairs)            (update :boundaries #(if (= "none" %) #{}
+                                                             (into #{} (map (fn [b] (keyword (str/replace b #"^:" "")))) (csv %)))))))
+
+(defn dispatch-pairs
+  "Returns `#{[dispatcher implementation]}` — the dispatch edges (`forms/dispatch-edges`) that cross
+   the `:dispatch` boundary: a protocol method or multimethod with TWO OR MORE implementations in
+   the project. A dispatcher with one implementation is an indirect call, not polymorphism; a
+   project's `:dispatch-edges` registries stay calls. `project-sym?` scopes both ends."
+  [edges project-sym?]
+  (let [poly  (filterv (fn [{:keys [from to kind]}]
+                         (and (#{:protocol :multimethod} kind) (project-sym? from) (project-sym? to)))
+                       edges)
+        impls (update-vals (group-by :from poly) #(count (into #{} (map :to) %)))]
+    (into #{} (keep (fn [{:keys [from to]}] (when (> (impls from 0) 1) [from to]))) poly)))
+
 (defn blast-inputs
   "Builds everything `blast/blast-radius` needs for the range in `opts` (same `opts` as `run`):
    analyzes the tree at ref-b, builds the call and attribute graphs, the effective I/O
@@ -620,6 +748,8 @@
         ;;     an explicit :cached-analysis still overrides). `src-root` is where the pipeline
         ;;     re-reads source (the materialized ref-b tree) so forms/rows match the analysis.
         {:keys [normalized src-root]} (load-analysis (assoc opts :ref-b ref-b))
+        ;; a `:refer` in an `ns` form imports a var; it is not a call of it
+        normalized      (update normalized :call-usages #(into [] (remove :refer) %))
         ;; (1.5) dynamic dispatch (§32.1): a multimethod calls its methods, a protocol fn its
         ;; implementations, a configured dispatcher what is registered with it. A `defmethod`
         ;; registration is NOT a call of the multimethod, so those usages are dropped.
@@ -642,6 +772,17 @@
                                (update-in [:call-in to] (fnil conj #{}) from)))
                          base-graph
                          synthetic)
+        ;; (2.5) boundary facts per call edge (see `edge-facts`): the platforms each edge is a
+        ;;       real call on, and the edges that cross a reference/message/dispatch boundary.
+        boundaries      (if (contains? opts :boundaries) (set (:boundaries opts)) default-boundaries)
+        call-graph      (cond-> (merge call-graph
+                                       (edge-facts normalized ns-prefixes (:component-macros opts) boundaries))
+                          (not (contains? boundaries :platform))
+                          (update :edge-langs update-vals #(if (seq %) #{:clj :cljs} %))
+                          (contains? boundaries :dispatch)
+                          ;; only real polymorphism: a dispatcher with one implementation is
+                          ;; an indirect call, not a boundary
+                          (assoc :dispatch-pairs (dispatch-pairs (:edges dispatch) project-sym?)))
         ;; (3) keyword index (row-range attribution, §20).
         kw-index        (ki/keyword-index (or (:analysis normalized) normalized))
         ;; (4) direct I/O profiles (T3) + declarative profiles (T5 plugins).
@@ -670,7 +811,12 @@
                                                    :body-readers?     (contains? rules :declared-body-reads)
                                                    :dictionary        dictionary})
         ;; (8) source-gated inferred I/O (T4) and the merged effective profiles.
-        inferred        (infer/inferred-io normalized call-graph io-profiles declared)
+        ;; a caller contributes to a writer's inferred writes only what it hands that writer
+        index-of        (var-indexer normalized src-root)
+        inferred        (infer/inferred-io normalized call-graph io-profiles declared
+                                           {:handed (fn [caller writer]
+                                                      (some-> (index-of caller)
+                                                              (slice/keywords-handed-to #{(name writer)})))})
         ;; ns -> source file, so call-graph nodes that are NOT clj-kondo var-definitions
         ;; (e.g. macro-registered job vars) still resolve to a review FILE (§27.1) instead
         ;; of collapsing into a nil-file bucket. File is attributed by the node's namespace.
@@ -766,6 +912,19 @@
         ;; (9.7) supply-side ROLE flags (§10): who writes / is on a write path. Stamped last so
         ;; neither a declaration's `:io` nor the RAD registry merge can mask the T3 sink match.
         effective       (stamp-roles effective io-profiles call-graph)
+        ;; (9.75) EGRESS: a library whose read sinks are never `:source?` (HTTP, a queue) is an
+        ;;        outbound transport — what is written there does not come back to this
+        ;;        project's readers as data. A writer whose every write sink is one is marked.
+        egress-sinks    (let [by-ns   (group-by (comp namespace key) all-sinks)
+                              egress? (fn [entries] (and (some #(contains? (:io (val %)) :read) entries)
+                                                         (not-any? #(:source? (val %)) entries)))]
+                          (into #{} (comp (filter (comp egress? val)) (mapcat val) (map key)) by-ns))
+        effective       (update-vals effective
+                                     (fn [p]
+                                       (let [ws (filter #(contains? (:io (get all-sinks %)) :write)
+                                                        (get-in p [:io :sinks]))]
+                                         (cond-> p
+                                           (and (seq ws) (every? egress-sinks ws)) (assoc :egress-only? true)))))
         ;; (9.8) OLD-ref supply of the changed vars (§10 supply-side symmetry; changed files only).
         old-side        (when (contains? rules :old-side-supply)
                           (old-side-profiles (assoc opts :ref-a ref-a) sinks changed))]
@@ -784,6 +943,22 @@
                 :rules           rules
                 :old-profiles    (:profiles old-side)
                 :pass-down-depth (:pass-down-depth opts)
+                :plumbing-keywords (some-> (:plumbing-keywords opts) set)
+                :hub-threshold   (:hub-threshold opts)
+                :presentation-prefixes (:presentation-prefixes opts)
+                :sink-vars       (set (keys all-sinks))
+                ;; code namespaces outside the project: the keywords they qualify are a
+                ;; library's envelope keys (F1)
+                ;; (and their dotted prefixes: `:ring/request` is Ring's), except a namespace a
+                ;; declared attribute uses — that one is the project's domain
+                :library-namespaces (let [libs   (into #{}
+                                                       (comp (keep #(some-> (:to %) str))
+                                                             (remove (fn [n] (some #(str/starts-with? n %) ns-prefixes))))
+                                                       (:namespace-usages normalized))
+                                          prefix (fn [n] (let [segs (str/split n #"\.")]
+                                                           (map #(str/join "." (take % segs)) (range 1 (inc (count segs))))))
+                                          domain (into #{} (keep #(when (keyword? %) (namespace %))) declared-kws)]
+                                      (into #{} (comp (mapcat prefix) (remove domain)) libs))
                 ;; §33 dependence slice: labels each coupling :value / :effect (ordering only)
                 :dependence      (when (get opts :slicing true)
                                    (dependence-fn {:normalized normalized :src-root src-root
@@ -841,6 +1016,16 @@
                             `swap!`/`reset!`/… (rule `:state-supply`, §32.2).
      * `:definition-forms`- fq symbols of forms `(head :some/key …)` that define that key
                             (added to `default-definition-forms`: `clojure.spec.alpha/def`).
+     * `:plumbing-keywords` - keywords that are infrastructure (a connection, an audit tag) read
+                            by nearly everything. A change that supplies one is reported as
+                            HIGH RISK (`:high-risk`, with its reader count) instead of naming
+                            every reader.
+     * `:presentation-prefixes` - namespace prefixes of UI code (`[\"myapp.ui.\"]`): reached vars
+                            there are named but supply no keywords (see `blast/fixpoint-reach`).
+     * `:boundaries`       - subset of `default-boundaries` to apply (default all).
+     * `:hub-threshold`    - integer: treat ANY keyword read from at least this many files like a
+                            `:plumbing-keywords` entry (HIGH RISK, readers not enumerated).
+                            Off by default, so the radius stays complete.
      * `:pass-down-depth` - call hops rules `:pass-down-supply` and `:builder-supply` look
                             for a writer (default 2; 0 turns both off).
      * `:slicing`         - false to skip the §33 dependence slice (no `:dependence` labels).
@@ -934,7 +1119,7 @@
    `--cache-dir`, `--kondo-bin`, `--cached-analysis`, `--extra-rules reader-callers,wire-writes`,
    `--effect-only name|skip`, `--pass-down-depth n`, `--slicing false`,
    and the trust-list (§7 lever 2):
-   `--trust-keywords :a/b,:c/d`, `--trust-vars ns/x,ns/y`, `--trust-namespaces a.b,c.d`."
+   `--plumbing-keywords :a/b,:c/d`, `--trust-keywords :a/b,:c/d`, `--trust-vars ns/x,ns/y`, `--trust-namespaces a.b,c.d`."
   [& args]
   (case (first args)
     "review"   (review-command (rest args))
@@ -953,13 +1138,10 @@
                       (:trust-keywords pairs)   (assoc :keywords   (csv->set (:trust-keywords pairs) #(keyword (subs % 1))))
                       (:trust-vars pairs)       (assoc :vars       (csv->set (:trust-vars pairs) symbol))
                       (:trust-namespaces pairs) (assoc :namespaces (csv->set (:trust-namespaces pairs) identity)))
-          opts      (cond-> (dissoc pairs :trust-keywords :trust-vars :trust-namespaces)
+          opts      (cond-> (coerce-boundary-flags (dissoc pairs :trust-keywords :trust-vars :trust-namespaces))
                       (:ns-prefixes pairs) (update :ns-prefixes csv->vec)
                       (:paths pairs)       (update :paths csv->vec)
                       (:extra-rules pairs) (update :extra-rules csv->set keyword)
-                      (:effect-only pairs) (update :effect-only keyword)
-                      (:pass-down-depth pairs) (update :pass-down-depth parse-long)
-                      (:slicing pairs)     (update :slicing #(not= "false" %))
                       (= :commit (first refs)) (assoc :commit (second refs))
                       (and refs (not= :commit (first refs))) (assoc :ref-a (first refs) :ref-b (second refs))
                       (seq trust)          (assoc :trust-list trust))]

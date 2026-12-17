@@ -99,7 +99,8 @@ the map to `store-totals!`.
 
 | scenario | the edit | what it shows |
 |---|---|---|
-| `logging-helper` | what `log/info!` prints | 25 couplings named; 2 by value (the direct callers), 23 by effect only, ranked last |
+| `logging-helper` | what `log/info!` prints | 2 by value (the direct callers), the rest by effect only, ranked last; the protocol's callers are not named — one implementation's logging does not cross the dispatch boundary |
+| `logging-helper-without-boundaries` | same, with `:boundaries #{}` | the protocol's callers and the event emitter come back |
 | `logging-helper-skip-effects` | same, with `:effect-only :skip` | the 2, and a frontier line counting what was left out |
 | `helper-of-one-output` | the formatter behind one resolver output | the component reading `:invoice/display-total` by value; readers of the other three outputs by effect |
 | `one-key-of-a-resolver` | one entry of a resolver's result map | the same split for an edit inside the resolver |

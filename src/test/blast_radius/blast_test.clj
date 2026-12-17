@@ -158,6 +158,202 @@
       (is (= 1 (get-in trusted [:run :trust-list-excluded])))
       (is (some #(re-find #"trust-list excluded 1" %) (get-in trusted [:run :recall-frontier]))))))
 
+(deftest plumbing-keywords-report-high-risk-instead-of-fanning-out
+  (let [profiles {'app/a {:file "a.clj" :outputs #{:k/a :k/conn} :writer? true :write-path? true}
+                  'app/r {:file "r.clj"}
+                  'app/h1 {:file "h1.clj"}
+                  'app/h2 {:file "h2.clj"}}
+        run      (fn [plumbing]
+                   (blast/blast-radius
+                    {:changed           [{:sym 'app/a :file "a.clj" :status :modified}]
+                     :call-graph        (call-graph)
+                     :attribute-graph   (readers {:k/a ['app/r] :k/conn ['app/h1 'app/h2]})
+                     :io-profiles       profiles
+                     :dictionary        {}
+                     :plumbing-keywords plumbing
+                     :wide-threshold    2}))]
+    (testing "without a declaration the plumbing keyword fans out, and is suggested as wide"
+      (let [r (run #{})]
+        (is (= 3 (get-in r [:run :named-count])))
+        (is (empty? (get-in r [:run :high-risk])))
+        (is (some #(re-find #"wide keywords: 1 .*:k/conn \(2 files\)" %) (get-in r [:run :recall-frontier])))))
+    (testing "a declared plumbing keyword is reported as HIGH RISK and its readers are not named"
+      (let [r (run #{:k/conn})]
+        (is (= 1 (get-in r [:run :named-count])))
+        (is (= [{:keyword :k/conn :declared? true :at ['app/a] :hop 0 :readers 2 :reader-files 2}]
+               (get-in r [:run :high-risk])))
+        (is (true? (get-in r [:keywords :k/conn :high-risk])))
+        (is (some #(re-find #"HIGH RISK: 1 plumbing.*:k/conn at app/a \(read by 2 var\(s\) in 2 file\(s\)\)" %)
+                  (get-in r [:run :recall-frontier])))
+        (is (not-any? #(re-find #"wide keywords" %) (get-in r [:run :recall-frontier])))))))
+
+(deftest hub-threshold-treats-widely-read-keywords-as-high-risk
+  (let [profiles {'app/a {:file "a.clj" :outputs #{:k/a :k/wide} :writer? true :write-path? true}
+                  'app/r {:file "r.clj"}
+                  'app/h1 {:file "h1.clj"}
+                  'app/h2 {:file "h2.clj"}}
+        run      (fn [threshold]
+                   (blast/blast-radius
+                    {:changed         [{:sym 'app/a :file "a.clj" :status :modified}]
+                     :call-graph      (call-graph)
+                     :attribute-graph (readers {:k/a ['app/r] :k/wide ['app/h1 'app/h2]})
+                     :io-profiles     profiles
+                     :dictionary      {}
+                     :hub-threshold   threshold}))]
+    (is (= 3 (get-in (run nil) [:run :named-count])))
+    (let [r (run 2)]
+      (is (= 1 (get-in r [:run :named-count])))
+      (is (= [{:keyword :k/wide :declared? false :at ['app/a] :hop 0 :readers 2 :reader-files 2}]
+             (get-in r [:run :high-risk])))
+      (is (some #(re-find #"hub by reader count" %) (get-in r [:run :recall-frontier]))))))
+
+(deftest presentation-namespaces-consume-but-do-not-supply
+  (let [cg       (call-graph ['app.ui/screen 'app/save!])
+        profiles {'app/save!   {:file "s.clj" :outputs #{:k/a} :writes #{:k/a} :writer? true :write-path? true}
+                  'app.ui/screen {:file "u.cljc" :outputs #{:k/x} :declared-outputs #{:k/x} :writer? true}
+                  'app/r1      {:file "r1.clj"}
+                  'app/r2      {:file "r2.clj"}}
+        run      (fn [prefixes]
+                   (blast/blast-radius
+                    {:changed         [{:sym 'app/save! :file "s.clj" :status :modified}]
+                     :call-graph      cg
+                     :attribute-graph (readers {:k/a ['app/r1] :k/x ['app/r2]})
+                     :io-profiles     profiles
+                     :dictionary      {}
+                     :presentation-prefixes prefixes}))
+        targets  #(set (map :target-sym (mapcat :affects (:candidates %))))]
+    (is (= #{'app.ui/screen 'app/r1 'app/r2} (targets (run nil))))
+    (let [r (run ["app.ui."])]
+      (is (= #{'app.ui/screen 'app/r1} (targets r)))
+      (is (some #(re-find #"presentation namespaces .*1 reached var" %) (get-in r [:run :recall-frontier]))))))
+
+(deftest call-edges-respect-platform-and-boundaries
+  (let [named   (fn [r] (set (map :target-sym (mapcat :affects (:candidates r)))))
+        run     (fn [cg profiles seed]
+                  (blast/blast-radius {:changed [{:sym seed :file (get-in profiles [seed :file]) :status :modified}]
+                                       :call-graph cg :attribute-graph {} :io-profiles profiles :dictionary {}}))]
+    (testing "platform: a JVM-only change does not make browser code stale through a .cljc var"
+      (let [cg       (assoc (call-graph ['app.m/mut 'app/srv] ['app.ui/btn 'app.m/mut])
+                            :edge-langs {['app.m/mut 'app/srv] #{:clj} ['app.ui/btn 'app.m/mut] #{:cljs}})
+            profiles {'app/srv {:file "srv.clj"} 'app.m/mut {:file "m.cljc"} 'app.ui/btn {:file "btn.cljs"}}
+            r        (run cg profiles 'app/srv)]
+        (is (= #{'app.m/mut} (named r)))
+        (is (= {:platform 1} (get-in r [:run :boundary-cuts])))
+        (is (= #{'app.ui/btn} (named (run cg profiles 'app.m/mut)))
+            "a change to the .cljc var itself reaches its browser caller")))
+    (testing "reference: a component named but not invoked carries only its own change"
+      (let [cg       (assoc (call-graph ['app.ui/Screen 'app/helper] ['app.ui/nav! 'app.ui/Screen])
+                            :edge-langs {['app.ui/Screen 'app/helper] #{:cljs} ['app.ui/nav! 'app.ui/Screen] #{}}
+                            :boundary {['app.ui/nav! 'app.ui/Screen] :reference})
+            profiles {'app/helper {:file "h.cljc"} 'app.ui/Screen {:file "s.cljs"} 'app.ui/nav! {:file "n.cljs"}}]
+        (is (= #{'app.ui/Screen} (named (run cg profiles 'app/helper))))
+        (is (= #{'app.ui/nav!} (named (run cg profiles 'app.ui/Screen))))))
+    (testing "dispatch: a transitive change in one implementation does not reach the protocol's callers"
+      (let [cg       (assoc (call-graph ['app/Impl 'app/helper] ['app.p/method 'app/Impl] ['app/use 'app.p/method])
+                            :edge-langs {} :dispatch-pairs #{['app.p/method 'app/Impl]})
+            profiles {'app/helper {:file "h.clj"} 'app/Impl {:file "i.clj"} 'app.p/method {:file "p.clj"} 'app/use {:file "u.clj"}}
+            r        (run cg profiles 'app/helper)]
+        (is (= #{'app/Impl} (named r)))
+        (is (= {:dispatch 1} (get-in r [:run :boundary-cuts])))
+        (is (some #(re-find #"boundaries: 1 call edge" %) (get-in r [:run :recall-frontier])))
+        (is (= #{'app.p/method 'app/use} (named (run cg profiles 'app/Impl)))
+            "a change to the implementation itself reaches the dispatcher and its callers")))))
+
+(deftest seed-does-not-supply-the-identity-its-writer-addresses
+  (let [cg       (call-graph ['app/job 'app/save!])
+        profiles {'app/job   {:file "j.clj"}
+                  'app/save! {:file "s.clj" :outputs #{:company/id :ep/total} :writer? true :write-path? true}
+                  'app/r-id  {:file "a.clj"}
+                  'app/r-tot {:file "b.clj"}}
+        r        (blast/blast-radius
+                  {:changed [{:sym 'app/job :file "j.clj" :status :modified}]
+                   :call-graph cg
+                   :attribute-graph (readers {:company/id ['app/r-id] :ep/total ['app/r-tot]})
+                   :io-profiles profiles
+                   :dictionary {:keywords {:company/id {:class :ownership}}}})
+        named    (set (map :target-sym (mapcat :affects (:candidates r))))]
+    (is (contains? named 'app/r-tot) "what the writer stores for the seed reaches its readers")
+    (is (not (contains? named 'app/r-id)) "the tenant key the writer addresses with does not")))
+
+(deftest seed-coupled-through-a-resolver-supplies-what-it-declares
+  (let [cg       (call-graph ['app/resolver 'app/helper])
+        profiles {'app/helper   {:file "h.clj" :outputs #{:party/id-number :lookup/result}}
+                  'app/resolver {:file "r.clj" :declared-outputs #{:lookup/result}}
+                  'app/r-party  {:file "a.clj"} 'app/r-result {:file "b.clj"}}
+        r        (blast/blast-radius
+                  {:changed [{:sym 'app/helper :file "h.clj" :status :modified}]
+                   :call-graph cg
+                   :attribute-graph (readers {:party/id-number ['app/r-party] :lookup/result ['app/r-result]})
+                   :io-profiles profiles :dictionary {}})
+        named    (set (map :target-sym (mapcat :affects (:candidates r))))]
+    (is (contains? named 'app/r-result))
+    (is (not (contains? named 'app/r-party))
+        "the helper's other keys go into an argument, not the resolver's output")))
+
+(deftest sinks-and-browser-code-do-not-re-derive-supply
+  (let [ag       (readers {:k/a ['app/facade 'app.ui/form] :k/b ['app/r-b] :k/c ['app/r-c]
+                           :state.app.ui/draft ['app.ui/r-draft]})
+        profiles {'app/seed     {:file "s.clj" :outputs #{:k/a} :writes #{:k/a} :writer? true :write-path? true}
+                  'app/facade   {:file "f.clj" :writes #{:k/b} :writer? true :write-path? true}
+                  'app.ui/form  {:file "form.cljs" :writes #{:k/c :state.app.ui/draft} :writer? true :write-path? true}
+                  'app/r-b {:file "b.clj"} 'app/r-c {:file "c.clj"} 'app.ui/r-draft {:file "d.cljs"}}
+        r        (blast/blast-radius {:changed [{:sym 'app/seed :file "s.clj" :status :modified}]
+                                      :call-graph (call-graph) :attribute-graph ag :io-profiles profiles
+                                      :dictionary {} :sink-vars #{'app/facade}})
+        named    (set (map :target-sym (mapcat :affects (:candidates r))))]
+    (is (contains? named 'app/facade) "the sink is named as a reader")
+    (is (not (contains? named 'app/r-b)) "but does not re-derive what its callers hand it")
+    (is (not (contains? named 'app/r-c)) "browser code persists no domain key")
+    (is (contains? named 'app.ui/r-draft) "its client state still couples")))
+
+(deftest egress-and-counter-writers-persist-no-domain-keys
+  (let [cg       (call-graph ['app/job 'app/notify!] ['app/job 'app/next-number!])
+        profiles {'app/job          {:file "j.clj"}
+                  'app/notify!      {:file "n.clj" :writer? true :egress-only? true :outputs #{:invoice/number}}
+                  'app/next-number! {:file "c.clj" :writer? true :state-only-writer? true
+                                     :outputs #{:numbering/prefix :state.app/seq} :state-writes #{:state.app/seq}}
+                  'app/r-num {:file "a.clj"} 'app/r-prefix {:file "b.clj"} 'app/r-seq {:file "d.clj"}}
+        r        (blast/blast-radius
+                  {:changed [{:sym 'app/job :file "j.clj" :status :modified}]
+                   :call-graph cg
+                   :attribute-graph (readers {:invoice/number ['app/r-num] :numbering/prefix ['app/r-prefix]
+                                              :state.app/seq ['app/r-seq]})
+                   :io-profiles profiles :dictionary {}})
+        named    (set (map :target-sym (mapcat :affects (:candidates r))))]
+    (is (= #{'app/r-seq} named)
+        "a Slack post comes back to no reader; a counter atom stores only its own state")))
+
+(deftest browser-code-passes-down-client-state
+  (let [cg       (assoc (call-graph ['app.ui/control 'app.ui/grow!])
+                        :edge-langs {['app.ui/control 'app.ui/grow!] #{:cljs}})
+        profiles {'app.ui/control {:file "c.cljs"}
+                  'app.ui/grow!   {:file "p.cljs" :writer? true :state-only-writer? true
+                                   :outputs #{:state.app.ui/grown} :state-writes #{:state.app.ui/grown}}
+                  'app.ui/ungrow! {:file "p.cljs"}}
+        r        (blast/blast-radius
+                  {:changed [{:sym 'app.ui/control :file "c.cljs" :status :modified}]
+                   :call-graph cg :attribute-graph (readers {:state.app.ui/grown ['app.ui/ungrow!]})
+                   :io-profiles profiles :dictionary {}})]
+    (is (contains? (set (map :target-sym (mapcat :affects (:candidates r)))) 'app.ui/ungrow!)
+        "a browser atom couples the code that sets it to the code that reads it")))
+
+(deftest framework-envelope-and-dynamic-context-are-not-passed-down
+  (let [cg       (call-graph ['app/job 'app/save!])
+        profiles {'app/job   {:file "j.clj"}
+                  'app/save! {:file "s.clj" :writer? true :write-path? true
+                              :outputs #{:ep/total :com.lib.form/delta :state.app.ctx/*request*}}
+                  'app/r-tot {:file "a.clj"} 'app/r-env {:file "b.clj"} 'app/r-ctx {:file "c.clj"}}
+        r        (blast/blast-radius
+                  {:changed [{:sym 'app/job :file "j.clj" :status :modified}]
+                   :call-graph cg
+                   :attribute-graph (readers {:ep/total ['app/r-tot] :com.lib.form/delta ['app/r-env]
+                                              :state.app.ctx/*request* ['app/r-ctx]})
+                   :io-profiles profiles :dictionary {}
+                   :library-namespaces #{"com.lib.form"}})
+        named    (set (map :target-sym (mapcat :affects (:candidates r))))]
+    (is (= #{'app/r-tot} named)
+        "a library's envelope key and the context the writer binds are not what the job hands it")))
+
 (deftest reader-callers-is-opt-in
   (let [cg       (call-graph ['app/persist! 'app/read-total] ['app/main 'app/persist!])
         ag       (readers {:inv/total ['app/read-total] :doc/copy ['app/copy-reader]})

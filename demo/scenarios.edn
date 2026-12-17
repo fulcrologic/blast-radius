@@ -81,15 +81,23 @@
  ;; value or only effect
  ;; ---------------------------------------------------------------------------
  {:name   "logging-helper"
-  :about  "The logging function changes what it prints. Much of the app runs it; nothing uses what it returns."
+  :about  "The logging function changes what it prints. Much of the app runs it; nothing uses what it returns. The no-op notifier (`extend-type nil`) logs through it, but a protocol's callers do not depend on what one implementation logs: the dispatch boundary stops there."
   :edits  [["src/main/tally/log.clj" "(println \"INFO\" msg kvs)" "(println \"[info]\" msg kvs)"]]
+  :expect {:changed   #{tally.log/info!}
+           :named     {tally.resolvers/invoice-totals {:stale-via #{tally.log/info!} :hop 1 :dependence :value}
+                       tally.notify/extend-type<nil>  {:stale-via #{tally.log/info!}}
+                       tally.payment/balance          {:dependence :effect}
+                       tally.ui.invoice/InvoiceTotals {:dependence :effect}}
+           :not-named #{tally.notify/send! tally.payment/record!}
+           :frontier  ["effect-only couplings" "1 dispatch"]}}
+
+ {:name   "logging-helper-without-boundaries"
+  :about  "The same change with every boundary off (`:boundaries #{}`): the logging change crosses the protocol to every caller of `send!`, and on to the code that emits the event."
+  :edits  [["src/main/tally/log.clj" "(println \"INFO\" msg kvs)" "(println \"[info]\" msg kvs)"]]
+  :opts   {:boundaries #{}}
   :expect {:changed  #{tally.log/info!}
-           :named    {tally.resolvers/invoice-totals {:stale-via #{tally.log/info!} :hop 1 :dependence :value}
-                      tally.notify/send!             {:dependence :effect}
-                      tally.payment/record!          {:dependence :effect}
-                      tally.payment/balance          {:dependence :effect}
-                      tally.ui.invoice/InvoiceTotals {:dependence :effect}}
-           :frontier ["effect-only couplings"]}}
+           :named    {tally.notify/send!    {:dependence :effect}
+                      tally.payment/record! {:dependence :effect}}}}
 
  {:name   "logging-helper-skip-effects"
   :about  "The same change with `:effect-only :skip`: what the changed code can reach only by effect is left out, and the frontier says how much."
